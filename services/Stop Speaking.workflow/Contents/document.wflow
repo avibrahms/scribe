@@ -59,8 +59,7 @@
 				<key>ActionParameters</key>
 				<dict>
 					<key>COMMAND_STRING</key>
-					<string>$HOME/bin/edge-tts-stream --stop 2>/dev/null
-exit 0</string>
+					<string>exec "$HOME/bin/edge-tts-stream" --stop &gt;/dev/null</string>
 					<key>CheckedForUserDefaultShell</key>
 					<true/>
 					<key>inputMethod</key>

@@ -52,12 +52,11 @@
                 <key>ActionParameters</key>
                 <dict>
                     <key>COMMAND_STRING</key>
-                    <string>~/bin/speak-selection.sh "$@" 2>/dev/null
-exit 0</string>
+                    <string>exec "$HOME/bin/speak-selection.sh" --stdin</string>
                     <key>CheckedForUserDefaultShell</key>
                     <true/>
                     <key>inputMethod</key>
-                    <integer>1</integer>
+                    <integer>0</integer>
                     <key>shell</key>
                     <string>/bin/bash</string>
                     <key>source</key>

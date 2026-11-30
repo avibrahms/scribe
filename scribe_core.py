@@ -29,13 +29,14 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import uuid
 import wave
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
-import sounddevice as sd
 import httpx
 
 
@@ -149,53 +150,131 @@ DEFAULT_VOICE = "en-US-AvaMultilingualNeural"
 
 # ---------- history -------------------------------------------------------
 
+_history_lock = threading.RLock()
+
+
+def _utc_naive(when: datetime | None) -> datetime:
+    if when is None:
+        when = datetime.now(timezone.utc)
+    return when.astimezone(timezone.utc).replace(tzinfo=None) if when.tzinfo else when
+
+
+def _history_rows(file):
+    for line in file:
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if isinstance(row, dict) and isinstance(row.get("text"), str):
+            yield row
+
+
 def append_history(text: str, duration_ms: int,
-                   when: datetime | None = None) -> None:
+                   when: datetime | None = None, *, recording_id: str | None = None) -> None:
     """`when` is a UTC time; defaults to now (recovered audio passes the
     moment it was recorded)."""
     row = {
-        "ts": (when or datetime.utcnow()).isoformat(timespec="seconds") + "Z",
+        "ts": _utc_naive(when).isoformat(timespec="microseconds") + "Z",
         "text": text,
         "duration_ms": duration_ms,
     }
-    with HISTORY_FILE.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with _history_lock, HISTORY_FILE.open("a+b") as f:
+        if sys.platform == "darwin":
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX)
+        if recording_id:
+            f.seek(0)
+            if any(r.get("recording_id") == recording_id for r in _history_rows(f)):
+                os.fsync(f.fileno())
+                return
+            row["recording_id"] = recording_id
+        f.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+        f.flush()
+        if recording_id:
+            os.fsync(f.fileno())  # recovery may now move the only pending audio
 
 
 def load_history(limit: int = 50) -> list[dict]:
-    if not HISTORY_FILE.exists():
+    if limit <= 0:
         return []
-    rows: list[dict] = []
-    with HISTORY_FILE.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rows.append(json.loads(line))
-            except Exception:
-                pass
-    return rows[-limit:][::-1]  # newest first
+    try:
+        with _history_lock, HISTORY_FILE.open("rb") as f:
+            rows = list(_history_rows(f))
+    except FileNotFoundError:
+        return []
+    # Older rows have whole-second UTC timestamps. Reverse first so later
+    # appends still win ties, then rank recovered audio by recording time.
+    rows.reverse()
+    rows.sort(key=lambda r: str(r.get("ts", "")).removesuffix("Z"), reverse=True)
+    return rows[:limit]
 
 
 def clear_history() -> None:
-    if HISTORY_FILE.exists():
-        HISTORY_FILE.unlink()
+    with _history_lock:
+        HISTORY_FILE.unlink(missing_ok=True)
 
 
 # ---------- config & API key ---------------------------------------------
 
-def load_cfg() -> dict:
-    if CONFIG_FILE.exists():
-        try:
-            return json.loads(CONFIG_FILE.read_text())
-        except Exception:
+def _atomic_write(path: Path, contents: bytes) -> None:
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            tmp = Path(f.name)
+            f.write(contents)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def _write_json(path: Path, data: dict) -> None:
+    _atomic_write(path, json.dumps(data, indent=2).encode("utf-8"))
+
+
+def _read_json_object(path: Path) -> dict:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("the settings must be a JSON object")
+    return data
+
+
+def _load_settings(path: Path, backup: Path | None = None) -> dict:
+    try:
+        return _read_json_object(path)
+    except FileNotFoundError:
+        if not backup or not backup.exists():
             return {}
+    except ValueError as exc:
+        damaged = path.with_name(f"{path.name}.damaged-{uuid.uuid4().hex}")
+        path.replace(damaged)
+        print(f"[settings] Preserved unreadable settings at {damaged}: {exc}", file=sys.stderr)
+    if backup and backup.exists():
+        data = _load_settings(backup)
+        _write_json(path, data)
+        return data
     return {}
 
 
+_config_lock = threading.RLock()
+
+
+def load_cfg() -> dict:
+    with _config_lock:
+        return _load_settings(CONFIG_FILE, CONFIG_FILE.with_suffix(".last-good.json"))
+
+
 def save_cfg(cfg: dict) -> None:
-    CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
+    with _config_lock:
+        _write_json(CONFIG_FILE, cfg)
+        try:
+            _write_json(CONFIG_FILE.with_suffix(".last-good.json"), cfg)
+        except OSError as exc:
+            # The active config was saved. Its helper mirror must still be
+            # updated even when the extra recovery copy cannot be refreshed.
+            print(f"[settings] Could not refresh the settings backup: {exc}", file=sys.stderr)
 
 
 SUPPORTED_STT_LANGS = {"en", "fr", "es", "de", "it", "auto"}
@@ -747,16 +826,10 @@ def _drop_openai_settings() -> None:
         for k in stale:
             del cfg[k]
         save_cfg(cfg)
-    try:
-        mirror = json.loads(SETTINGS_FILE.read_text())
-    except Exception:
-        return
+    mirror = _load_settings(SETTINGS_FILE)
     kept = {k: v for k, v in mirror.items() if not k.startswith("openai_")}
     if len(kept) != len(mirror):
-        try:
-            SETTINGS_FILE.write_text(json.dumps(kept, indent=2))
-        except Exception:
-            pass
+        _write_json(SETTINGS_FILE, kept)
 
 
 def resolve_tts_voice(engine: str, text: str) -> tuple[str, str | None]:
@@ -775,12 +848,7 @@ def resolve_tts_voice(engine: str, text: str) -> tuple[str, str | None]:
 def _write_speak_settings(**fields) -> None:
     """Mirror TTS settings into the speak-selection settings.json, the only
     place the standalone helpers (and so the hotkeys) read them from."""
-    settings = {}
-    if SETTINGS_FILE.exists():
-        try:
-            settings = json.loads(SETTINGS_FILE.read_text())
-        except Exception:
-            settings = {}
+    settings = _load_settings(SETTINGS_FILE)
     # Ensure the helper always has sane values present.
     settings.setdefault("speechify_voice", DEFAULT_SPEECHIFY_VOICE)
     # Always refreshed rather than defaulted: these are derived from the voice
@@ -792,10 +860,7 @@ def _write_speak_settings(**fields) -> None:
     for k, v in fields.items():
         if v is not None:
             settings[k] = v
-    try:
-        SETTINGS_FILE.write_text(json.dumps(settings, indent=2))
-    except Exception:
-        pass
+    _write_json(SETTINGS_FILE, settings)
 
 
 def speechify_api_key() -> str:
@@ -850,7 +915,6 @@ def save_speechify_key(key: str) -> None:
 
 import collections  # noqa: E402  (grouped with Recorder which needs it)
 import queue      # noqa: E402  (grouped with Recorder which needs it)
-import threading  # noqa: E402  (grouped with Recorder which needs it)
 
 
 # The audio capture subprocess — embedded as a string so there's no extra
@@ -915,11 +979,8 @@ _MAX_QUEUED = (SR * 600) // BLOCKSIZE
 # there — a write() syscall on the RT thread, which on a machine that is
 # paging parks the thread for as long as the disk takes, with no slack for
 # PortAudio to absorb it. So a writer thread does the disk I/O instead.
-# That writer is joined with a timeout at stop, and a writer still stuck in
-# a slow write when the timeout expires would, if it shared one buffer with
-# the next recording, drain the NEXT clip's audio into the PREVIOUS clip's
-# file. Giving each capture its own state makes that impossible: a straggler
-# can only ever finish writing its own.
+# The parent bounds the stop command. Each stream retains its own callback
+# and buffer until the last writer has closed its file.
 class _Capture(object):
     def __init__(self, f):
         self.file = f
@@ -932,6 +993,11 @@ class _Capture(object):
         self.audible = threading.Event()
         self.capturing = True
         self.thread = None
+        self.error = ""
+
+    def fail(self, reason):
+        if not self.error:
+            self.error = " ".join(str(reason).splitlines())[:160]
 
     def drain(self):
         while self.chunks:
@@ -940,9 +1006,10 @@ class _Capture(object):
             except IndexError:
                 break
             try:
-                self.file.write(chunk)
-            except Exception:
-                pass
+                if self.file.write(chunk) != len(chunk):
+                    self.fail("The audio file was only partly written.")
+            except OSError as exc:
+                self.fail(exc)
 
     def run(self):
         while self.capturing:
@@ -954,38 +1021,49 @@ class _Capture(object):
             # (up to a quarter second of speech) would die with it.
             try:
                 self.file.flush()
-            except Exception:
-                pass
+            except OSError as exc:
+                self.fail(exc)
 
     # Stop accepting audio, flush everything captured so far, close the file.
     def finish(self):
         self.capturing = False
         self.event.set()
         if self.thread is not None:
-            self.thread.join(timeout=1.0)
+            # Only one writer may touch the file at once. The parent bounds
+            # the entire stop command and preserves whatever reached disk.
+            self.thread.join()
             self.thread = None
         try:
             self.drain()       # whatever the writer hadn't picked up yet
             self.file.flush()
+        except OSError as exc:
+            self.fail(exc)
+        try:
             self.file.close()
-        except Exception:
-            pass
+        except OSError as exc:
+            self.fail(exc)
+        return self.error
+
+    def callback(self, indata, frames, t, status):
+        # Bound to this capture so a late callback from a closing device
+        # cannot write audio for the previous clip into the next one.
+        if not self.capturing:
+            return
+        if status.input_overflow:
+            self.fail("The input lost audio samples.")
+        if len(self.chunks) >= _MAX_QUEUED:
+            self.fail("The audio write buffer filled up.")
+            return
+        chunk = bytes(indata)
+        self.chunks.append(chunk)
+        self.event.set()
+        if not self.live.is_set():
+            self.live.set()
+        if not self.audible.is_set() and chunk.count(0) != len(chunk):
+            self.audible.set()
 
 
 _cap = None   # the in-flight _Capture, or None
-
-def _cb(indata, frames, t, status):
-    # Real-time thread. Append and return — nothing blocking, ever.
-    c = _cap
-    if c is not None and c.capturing and len(c.chunks) < _MAX_QUEUED:
-        chunk = bytes(indata)
-        c.chunks.append(chunk)
-        c.event.set()
-        if not c.live.is_set():
-            c.live.set()
-        # Only scanned until the first sound, and count() is a C loop.
-        if not c.audible.is_set() and chunk.count(0) != len(chunk):
-            c.audible.set()
 
 def _do_start(arg):
     global _stream, _cap
@@ -1156,7 +1234,7 @@ def _open_verified(cap, device):
                 if sys.platform == "darwin" else SR)
         s = sd.InputStream(
             samplerate=rate, channels=1, dtype="int16",
-            blocksize=BLOCKSIZE, callback=_cb, device=index,
+            blocksize=BLOCKSIZE, callback=cap.callback, device=index,
         )
     except Exception as exc:
         return str(exc)
@@ -1218,15 +1296,16 @@ def _stop_locked():
             # Bluetooth's delivery tail has already elapsed in _do_stop.
             s.stop()
         except Exception as exc:
-            sys.stderr.write("[child] stop err: " + str(exc) + "\n")
-            sys.stderr.flush()
+            if _cap is not None:
+                _cap.fail(exc)
         _release(s)
     # After s.stop() no further callback can fire, so nothing more will be
     # appended and finish() sees the complete recording.
     cap = _cap
     _cap = None
     if cap is not None:
-        cap.finish()
+        return cap.finish()
+    return ""
 
 def _do_stop():
     # Outside the lock: the callback keeps appending meanwhile, and the
@@ -1235,8 +1314,8 @@ def _do_stop():
     if _stream is not None and _tail > 0:
         time.sleep(_tail)
     with _lock:
-        _stop_locked()
-        return "ok"
+        error = _stop_locked()
+        return "err capture " + error if error else "ok"
 
 def _reply(msg):
     _PROTO.write(msg + "\n")
@@ -1336,11 +1415,14 @@ class _RecordService:
         self._warm_lock = threading.Lock()
         self._warming: threading.Thread | None = None
         self._closed = False
-        self.sample_rate = 16000
+        self._active: Recorder | None = None
 
     # -- lifecycle ----------------------------------------------------
 
     def _spawn(self) -> None:
+        if self._proc is not None:
+            self._terminate_child(self._proc)
+            self._proc = None
         proc = subprocess.Popen(
             [_child_python(), "-u", "-c", _AUDIO_CHILD_SCRIPT,
              str(Recorder.SAMPLE_RATE), str(self.BLOCKSIZE),
@@ -1366,8 +1448,7 @@ class _RecordService:
                          daemon=True).start()
         line = self._await(timeout=5.0)
         if line != "ready":
-            try: proc.kill()
-            except Exception: pass
+            self._terminate_child(proc)
             raise RuntimeError(
                 f"audio service did not start (got {line!r}); "
                 f"stderr: {' | '.join(self._errtail)[:200]}"
@@ -1466,6 +1547,8 @@ class _RecordService:
 
     def _send(self, cmd: str, timeout: float):
         if self._proc is None or self._proc.poll() is not None:
+            if cmd == "stop":
+                return None
             self._spawn()
         try:
             assert self._proc is not None and self._proc.stdin is not None
@@ -1476,18 +1559,18 @@ class _RecordService:
             return None
         return self._await(timeout)
 
+    def _terminate_child(self, proc: subprocess.Popen) -> None:
+        proc.kill()
+        proc.wait(timeout=self.KILL_WAIT)
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+
     def _kill(self) -> None:
-        """SIGKILL the child. Cannot fail. Releases the mic at the kernel."""
+        """Kill and reap the child before replacing it."""
         if self._proc is None:
             return
-        try:
-            self._proc.kill()
-            try:
-                self._proc.wait(timeout=self.KILL_WAIT)
-            except Exception:
-                pass
-        except Exception:
-            pass
+        self._terminate_child(self._proc)
         self._proc = None
         # Rebuild the standby child right away rather than leaving the next
         # press to pay for it. The warm thread takes the same lock we are
@@ -1497,7 +1580,7 @@ class _RecordService:
 
     # -- public API ---------------------------------------------------
 
-    def _accept_start(self, response: str | None) -> bool:
+    def _accept_start(self, recorder: Recorder, response: str | None) -> bool:
         if response is None or not response.startswith("ok rate="):
             return False
         try:
@@ -1506,10 +1589,11 @@ class _RecordService:
             return False
         if rate <= 0:
             return False
-        self.sample_rate = rate
+        recorder._sample_rate = rate
+        self._active = recorder
         return True
 
-    def start(self, path: str, device: str = "") -> bool:
+    def start(self, recorder: Recorder, path: str, device: str = "") -> bool:
         """
         Begin capture to `path` (raw 16-bit mono PCM) from the input named
         `device`, or the system default when empty or not connected. Returns
@@ -1517,10 +1601,14 @@ class _RecordService:
         """
         cmd = f"start {path}\t{device}" if device else f"start {path}"
         with self._lock:
+            if self._closed:
+                return False
+            if self._active is not None:
+                self._stop_active()
             t0 = time.monotonic()
             warm = self._proc is not None and self._proc.poll() is None
             resp = self._send(cmd, timeout=self.START_TIMEOUT)
-            if self._accept_start(resp):
+            if self._accept_start(recorder, resp):
                 # The number to look at when "the mic icon took ages": this
                 # is the whole press-to-capture cost, and whether the child
                 # had to be built first.
@@ -1549,33 +1637,36 @@ class _RecordService:
                 resp = self._send(cmd, timeout=self.START_TIMEOUT)
             except Exception as exc:
                 print(f"[rec svc] respawn start failed: {exc}", file=sys.stderr)
-                return False
-            return self._accept_start(resp)
-
-    def stop(self) -> bool:
-        """
-        Stop current capture. Returns True on a clean stop. On False the
-        child was SIGKILLed (because it was hung inside PortAudio) —
-        whatever was written to the file before that is still usable.
-        """
-        with self._lock:
-            if self._proc is None or self._proc.poll() is not None:
+                resp = None
+            if self._accept_start(recorder, resp):
                 return True
-            t0 = time.monotonic()
-            resp = self._send("stop", timeout=self.CMD_TIMEOUT + self.BLUETOOTH_TAIL)
-            if resp == "ok":
-                took = time.monotonic() - t0
-                if took > 0.75 + self.BLUETOOTH_TAIL:
-                    print(f"[rec svc] slow stop: {took:.2f}s", file=sys.stderr)
-                return True
-            # The child is stuck in PortAudio. SIGKILL is the only thing
-            # that will reliably free the mic and clear the orange icon.
-            # _kill() immediately warms a replacement, so this costs the mic
-            # for this clip but not the latency of the next press.
-            print(f"[rec svc] stop got {resp!r} after "
-                  f"{time.monotonic() - t0:.2f}s; SIGKILL", file=sys.stderr)
-            self._kill()
+            self._kill()  # a timed-out retry can still open the microphone
             return False
+
+    def stop(self, recorder: Recorder) -> None:
+        with self._lock:
+            if self._active is recorder:
+                self._stop_active()
+
+    def _stop_active(self) -> None:
+        # Caller owns the lock. A new start may get here before the previous
+        # recording's finalizer: stop and flush that exact clip first.
+        recorder = self._active
+        self._active = None
+        t0 = time.monotonic()
+        resp = self._send("stop", timeout=self.CMD_TIMEOUT + self.BLUETOOTH_TAIL)
+        if resp == "ok":
+            took = time.monotonic() - t0
+            if took > 0.75 + self.BLUETOOTH_TAIL:
+                print(f"[rec svc] slow stop: {took:.2f}s", file=sys.stderr)
+            return
+        if resp and resp.startswith("err capture "):
+            recorder.capture_error = resp.removeprefix("err capture ")
+        else:
+            recorder.orphaned = True
+            recorder.capture_error = "The audio device stopped responding. The recording may be incomplete."
+        print(f"[rec svc] {recorder.capture_error}", file=sys.stderr)
+        self._kill()
 
     def shutdown(self) -> None:
         # Set before anything else: _kill() re-warms by default, and a
@@ -1628,8 +1719,9 @@ class Recorder:
 
     def __init__(self) -> None:
         self._tmp_path: str | None = None
-        self._started_at: float = 0.0
+        self.started_at: datetime | None = None
         self._sample_rate = self.SAMPLE_RATE
+        self.capture_error = ""
         # True when the service had to be SIGKILLed because it hung.
         # Whatever PCM made it to disk is still read and transcribed.
         self.orphaned: bool = False
@@ -1640,42 +1732,43 @@ class Recorder:
         )
         self._tmp_path = tmp.name
         tmp.close()
-        self._started_at = time.time()
-        if not _svc.start(self._tmp_path, load_input_device()):
-            # Clean up the empty temp file so it doesn't leak.
-            try: os.unlink(self._tmp_path)
-            except Exception: pass
+        self.started_at = _utc_naive(None)
+        try:
+            if not _svc.start(self, tmp.name, load_input_device()):
+                raise RuntimeError("audio service failed to start recording")
+        except BaseException:
+            Path(tmp.name).unlink(missing_ok=True)
             self._tmp_path = None
-            raise RuntimeError("audio service failed to start recording")
-        self._sample_rate = _svc.sample_rate
+            raise
 
     def stop(self, timeout: float | None = None) -> tuple[bytes, int]:
-        duration_ms = int((time.time() - self._started_at) * 1000)
-        stopped_cleanly = _svc.stop()
-        self.orphaned = not stopped_cleanly
+        _svc.stop(self)
+        if self._tmp_path is None:
+            return b"", 0
+        path = Path(self._tmp_path)
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            self.capture_error = f"Could not read recorded audio at {path}: {exc}"
+            print(f"[rec] {self.capture_error}", file=sys.stderr)
+            return b"", 0
 
-        data = b""
-        if self._tmp_path is not None:
-            try:
-                if os.path.exists(self._tmp_path):
-                    with open(self._tmp_path, "rb") as f:
-                        data = f.read()
-            except Exception as exc:
-                print(f"[rec] read error: {exc}", file=sys.stderr)
-            try: os.unlink(self._tmp_path)
-            except Exception: pass
-            self._tmp_path = None
-
-        if not data:
-            return b"", duration_ms
-
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)
-            w.setframerate(self._sample_rate)
-            w.writeframes(data)
-        return buf.getvalue(), duration_ms
+        duration_ms = len(data) * 1000 // (2 * self._sample_rate)
+        wav_bytes = b""
+        if data:
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(self._sample_rate)
+                w.writeframes(data)
+            wav_bytes = buf.getvalue()
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            print(f"[rec] Could not remove temporary audio at {path}: {exc}", file=sys.stderr)
+        self._tmp_path = None
+        return wav_bytes, duration_ms
 
 
 # ---------- Whisper STT via Groq ------------------------------------------
@@ -1763,28 +1856,28 @@ def transcribe(wav_bytes: bytes, language: str | None = "en",
     limit, sent in parts whose transcripts are joined. With `raise_errors`,
     any failed part raises, so the caller keeps the whole recording.
     """
-    if not groq_api_key() or not wav_bytes:
+    if not wav_bytes:
         return ""
-    texts = [_transcribe_one(p, language, raise_errors).strip()
+    key = groq_api_key()
+    if not key:
+        if raise_errors:
+            raise TranscriptionError("The Groq API key is missing.")
+        return ""
+    texts = [_transcribe_one(p, language, raise_errors, key).strip()
              for p in wav_upload_parts(wav_bytes)]
     return " ".join(t for t in texts if t)
 
 
 def _transcribe_one(wav_bytes: bytes, language: str | None,
-                    raise_errors: bool) -> str:
+                    raise_errors: bool, key: str) -> str:
     """
     Transcribe one upload-sized WAV with Groq Whisper.
 
-    Returns "" for no key, no audio, or no speech. A request that fails
+    Returns "" for no speech. A request that fails
     (after retrying transient network errors) also returns "" unless
     `raise_errors` is set, in which case TranscriptionError is raised so the
     caller can keep the audio instead of silently discarding it.
     """
-    key = groq_api_key()
-    if not key:
-        return ""
-    if not wav_bytes:
-        return ""
     data = {
         "model": STT_MODEL,
         "response_format": "json",
@@ -1806,9 +1899,10 @@ def _transcribe_one(wav_bytes: bytes, language: str | None,
                     data=data,
                 )
                 r.raise_for_status()
-                return correct_dictation_terms(
-                    (r.json().get("text") or "").strip()
-                )
+                result = r.json()
+                if not isinstance(result, dict) or not isinstance(result.get("text"), str):
+                    raise ValueError("Groq did not return a transcript field.")
+                return correct_dictation_terms(result["text"].strip())
         except httpx.TransportError as exc:
             # Connection, DNS, timeouts: worth another go.
             last = exc
@@ -1831,17 +1925,14 @@ def _transcribe_one(wav_bytes: bytes, language: str | None,
 UNSENT_DIR = CONFIG_DIR / "unsent-recordings"
 
 
-def save_unsent_recording(wav_bytes: bytes) -> Path:
-    """Keep a recording that could not be transcribed, so it isn't lost."""
+def save_unsent_recording(wav_bytes: bytes, *, language: str | None = None,
+                          when: datetime | None = None) -> Path:
+    """Atomically publish a pending WAV with its capture time and language."""
     UNSENT_DIR.mkdir(parents=True, exist_ok=True)
-    path = UNSENT_DIR / f"scribe-{datetime.now():%Y%m%d-%H%M%S}.wav"
-    path.write_bytes(wav_bytes)
-    # Bounded: keep the most recent 20.
-    for old in sorted(UNSENT_DIR.glob("scribe-*.wav"))[:-20]:
-        try:
-            old.unlink()
-        except Exception:
-            pass
+    stamp = _utc_naive(when).strftime("%Y%m%d-%H%M%S.%fZ")
+    lang = language if language in SUPPORTED_STT_LANGS else "auto"
+    path = UNSENT_DIR / f"scribe-{stamp}-{lang}-{uuid.uuid4().hex}.wav"
+    _atomic_write(path, wav_bytes)
     return path
 
 
@@ -1912,22 +2003,33 @@ def wav_duration_ms(wav_bytes: bytes) -> int:
 
 
 RECOVERED_DIR = UNSENT_DIR / "recovered"
+_UNSENT_NAME = re.compile(r"scribe-(\d{8}-\d{6}\.\d{6}Z)-([a-z]+)-[0-9a-f]{32}\.wav")
 
 
 def list_unsent_recordings() -> list[Path]:
     """Saved recordings still waiting for a transcript, oldest first."""
     if not UNSENT_DIR.exists():
         return []
-    return sorted(UNSENT_DIR.glob("scribe-*.wav"))
+    return sorted(UNSENT_DIR.glob("scribe-*.wav"),
+                  key=lambda p: (unsent_recorded_at(p) or datetime.min, p.name))
 
 
 def unsent_recorded_at(path: Path) -> datetime | None:
-    """UTC time the recording was saved, read from its file name."""
+    """UTC capture time, or the save time encoded by older Scribe versions."""
     try:
+        match = _UNSENT_NAME.fullmatch(path.name)
+        if match:
+            return datetime.strptime(match[1], "%Y%m%d-%H%M%S.%fZ")
         local = datetime.strptime(path.stem, "scribe-%Y%m%d-%H%M%S")
     except ValueError:
         return None
-    return datetime.utcfromtimestamp(local.timestamp())
+    return local.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def unsent_language(path: Path, default: str | None) -> str | None:
+    match = _UNSENT_NAME.fullmatch(path.name)
+    lang = match[2] if match else default
+    return None if lang == "auto" else lang
 
 
 def transcribe_unsent(path: Path, language: str | None) -> str:
@@ -1936,8 +2038,10 @@ def transcribe_unsent(path: Path, language: str | None) -> str:
     Raises TranscriptionError if any part fails, so nothing half-done is
     treated as recovered.
     """
-    return transcribe(path.read_bytes(), language=language,
-                      raise_errors=True).strip()
+    wav_bytes = path.read_bytes()
+    if not wav_bytes:
+        raise TranscriptionError("The saved recording is empty.")
+    return transcribe(wav_bytes, language=language, raise_errors=True).strip()
 
 
 def mark_recovered(path: Path) -> Path:
@@ -1962,8 +2066,10 @@ _JUNK = {
 
 
 def is_garbage(text: str) -> bool:
-    norm = "".join(ch for ch in text.lower() if ch.isalpha())
-    return len(norm) < 2 or norm in _JUNK
+    if not text.strip():
+        return True
+    norm = "".join(ch for ch in text.lower() if ch.isalnum())
+    return norm in _JUNK
 
 
 # ---------- PortAudio hard reset ------------------------------------------

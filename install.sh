@@ -6,9 +6,9 @@
 #   2. Asks for your Groq API key (if not already set) and writes .env.
 #   3. Builds a signed Scribe.app bundle via py2app.
 #   4. Installs the bundle at ~/Applications/Scribe.app.
-#   5. Installs a LaunchAgent that auto-starts Scribe at login + restarts on exit.
+#   5. Installs a LaunchAgent that starts Scribe at login and after crashes.
 #   6. Installs the read-aloud helpers and Quick Actions (install-read-aloud.sh).
-#   7. Opens the three macOS permission panes you need to grant (once).
+#   7. Opens the Input Monitoring pane and lists the other permissions.
 #
 # Run from inside the cloned repo:
 #     ./install.sh
@@ -20,7 +20,6 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_BUNDLE="$HOME/Applications/Scribe.app"
 LAUNCH_AGENT="$HOME/Library/LaunchAgents/com.avi.scribe.plist"
-LOG_FILE="$REPO_DIR/menubar.log"
 
 cd "$REPO_DIR"
 
@@ -48,17 +47,22 @@ echo "==> installing dependencies"
 
 # --- 3. Groq API key ----------------------------------------------------
 
-if [[ ! -s "$REPO_DIR/.env" ]] || ! grep -q "^GROQ_API_KEY=" "$REPO_DIR/.env"; then
+if ! env -u GROQ_API_KEY "$REPO_DIR/venv/bin/python" -c \
+    'from scribe_core import load_dotenv, groq_api_key; load_dotenv(); raise SystemExit(0 if groq_api_key() else 1)'; then
     echo
     echo "Scribe uses Groq's free Whisper API for dictation."
     echo "Get a free key at https://console.groq.com/keys"
-    read -r -p "Paste your Groq API key: " GROQ_KEY
+    GROQ_KEY="${GROQ_API_KEY:-}"
+    if [[ -z "$GROQ_KEY" ]]; then
+        read -r -s -p "Paste your Groq API key: " GROQ_KEY
+        echo
+    fi
     if [[ -z "$GROQ_KEY" ]]; then
         echo "error: empty key — aborting." >&2
         exit 1
     fi
-    printf "GROQ_API_KEY=%s\n" "$GROQ_KEY" > "$REPO_DIR/.env"
-    chmod 600 "$REPO_DIR/.env"
+    (umask 077; printf '%s\n' "$GROQ_KEY" | "$REPO_DIR/venv/bin/python" -c \
+        'import sys; from scribe_core import save_groq_key_to_dotenv; save_groq_key_to_dotenv(sys.stdin.readline())')
     echo "==> wrote $REPO_DIR/.env (chmod 600, gitignored)"
 fi
 
@@ -83,40 +87,11 @@ codesign --force --sign - --identifier com.avi.scribe --deep "$APP_BUNDLE"
 # --- 5. LaunchAgent -----------------------------------------------------
 
 echo "==> installing LaunchAgent at $LAUNCH_AGENT"
-mkdir -p "$HOME/Library/LaunchAgents"
-cat > "$LAUNCH_AGENT" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.avi.scribe</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>$APP_BUNDLE/Contents/MacOS/Scribe</string>
-    </array>
-    <key>WorkingDirectory</key>
-    <string>$REPO_DIR</string>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>ThrottleInterval</key>
-    <integer>10</integer>
-    <key>LimitLoadToSessionType</key>
-    <string>Aqua</string>
-    <key>ProcessType</key>
-    <string>Interactive</string>
-    <key>StandardOutPath</key>
-    <string>$LOG_FILE</string>
-    <key>StandardErrorPath</key>
-    <string>$LOG_FILE</string>
-</dict>
-</plist>
-PLIST
+"$REPO_DIR/venv/bin/python" "$REPO_DIR/tools/mac_launch.py" write-agent
 
 launchctl bootout "gui/$(id -u)/com.avi.scribe" 2>/dev/null || true
 launchctl bootstrap "gui/$(id -u)" "$LAUNCH_AGENT"
+"$REPO_DIR/venv/bin/python" "$REPO_DIR/tools/mac_launch.py" wait
 
 # --- 6. read aloud ------------------------------------------------------
 

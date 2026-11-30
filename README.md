@@ -4,7 +4,7 @@
 
 Hold a modifier key anywhere on your computer, speak, release → the transcript pastes into whatever text field you're looking at. Miss the text field? Press `⌃⌘V` (macOS) or `Ctrl+Alt+V` (Windows) to paste the last transcript again. Every transcript is kept in a scrollable history you can copy from.
 
-No subscription, no account, no telemetry. The only thing that leaves your computer is a ~3-second audio clip sent to Groq's free Whisper API, and an optional TTS text string sent to the read-aloud engine you pick (Microsoft Edge's free endpoint, or Speechify).
+Dictation sends the full recording to Groq for transcription, splitting long recordings into smaller uploads. Read-aloud sends the text you choose to the selected speech service. On macOS, Speechify can fall back to Microsoft Edge, and Edge can fall back to the Mac’s local voice.
 
 **Supported:** macOS 12+ · Windows 10+
 
@@ -93,7 +93,7 @@ cd ~/Applications/Scribe
 1. Create a `venv/` and install `requirements.txt` + `requirements-mac.txt`.
 2. Prompt for your Groq API key and write it to `.env` (gitignored, `chmod 600`).
 3. Build `Scribe.app` via `py2app`, ad-hoc signed as `com.avi.scribe`, install to `~/Applications/Scribe.app`.
-4. Install a `launchd` agent so it auto-starts at login and restarts if it exits.
+4. Install a `launchd` agent so it starts at login and restarts after a crash. **Quit Scribe** keeps it closed until you start it again or log in again.
 5. Install the read-aloud helpers in `~/bin` and the ⌃D / ⌃X / ⌃S Quick Actions (`install-read-aloud.sh`; needs `pipx`, and `sox` for playback).
 6. Open the Input Monitoring pane so you can grant the first permission.
 
@@ -143,9 +143,10 @@ Windows has no TCC/permissions system to grant — Scribe just works. Caveats:
 - **Change hotkey**: tray menu → *Dictation Hotkey*. Options differ slightly per OS (macOS has Fn/🌐 + left/right modifiers; Windows has left/right Alt/Ctrl/Shift/Win).
 - **Change dictation language**: tray menu → *Dictation Language*.
 - **Choose the microphone** (macOS): menu → *Microphone*. The choice is kept even when macOS makes a reconnecting Bluetooth headset the default input again; *System default* follows macOS. A Bluetooth mic needs a moment to wake up, so wait for 🔴 before speaking, and Scribe keeps listening 0.4s after you release the key to catch the words still on their way. Built-in and USB mics get neither delay.
-- **Speak text aloud**: tray menu → *Test Voice*, *Read selected text* or *Read copied text*. On macOS, ⌃D (selection), ⌃X (clipboard) and ⌃S (stop) are Quick Actions installed by `install-read-aloud.sh`; give them their shortcuts once in System Settings → Keyboard → Keyboard Shortcuts → Services.
+- **Speak text aloud on Mac** using *Read selected text*, *Read copied text* or *Test Voice*. The installer also adds Quick Actions for ⌃D (selection), ⌃X (clipboard) and ⌃S (stop). Assign their shortcuts once in System Settings → Keyboard → Keyboard Shortcuts → Services. The Windows tray includes *Test Voice*.
 - **Set a voice per language**: tray menu → *Speechify TTS — tuning* or *Microsoft Edge TTS — tuning* → *Voice* → pick a voice inside a language's submenu.
 - **Browse history**: tray menu → *History*. Click any entry to copy it.
+- **Recover a Mac dictation** from *History → Recover failed recordings*. Scribe also retries saved recordings automatically. A recovered transcript appears at its original recording time, using the language selected when you dictated it.
 
 ## File locations
 
@@ -162,6 +163,7 @@ Windows has no TCC/permissions system to grant — Scribe just works. Caveats:
 - TTS language detection runs entirely on your machine (`bin/tts_lang.py`, no dependencies, no network) — text is never sent anywhere just to identify its language.
 - Nothing else leaves your machine. No analytics, no crash reporting, no phone-home.
 - Transcript history is stored locally as plain JSON Lines — easy to grep or delete.
+- On Mac, a failed upload is saved under `~/.config/scribe/unsent-recordings/`. Pending recordings stay there until recovered. Scribe keeps the latest 20 recovered audio files in the `recovered/` subdirectory. Clear History removes the transcript history and redacts old transcript entries in the app log.
 
 ## Uninstall
 

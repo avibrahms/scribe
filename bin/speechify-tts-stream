@@ -3,8 +3,7 @@
 Stream Speechify text-to-speech (simba-3.5) with low latency and a reliable
 stop, designed as a drop-in sibling of `edge-tts-stream`.
 
-It shares the SAME pid file and the SAME audio player (sox `play`) as
-edge-tts-stream so Scribe's existing three-path stop logic silences it too.
+It shares process ownership and the SoX player with edge-tts-stream.
 
 No third-party packages: Speechify's streaming REST endpoint is called with
 the standard library (urllib + ssl), and the streamed MP3 body is piped
@@ -26,12 +25,12 @@ from xml.sax.saxutils import escape
 
 # Shared with edge-tts-stream, deployed alongside: only one read runs at a
 # time, and `edge-tts-stream --stop` (and Scribe's stop) kills ours too.
-from tts_proc import CONFIG_DIR, claim, release, stop_existing
+from tts_proc import CONFIG_DIR, claim, player_command, player_lease, release, stop_command
 
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
 KEY_FILE = os.path.join(CONFIG_DIR, "speechify_key")
 
-PLAYER_CMD = ["/opt/homebrew/bin/play", "-t", "mp3", "-q", "-"]
+PLAYER_CMD = player_command()
 
 API_URL = "https://api.speechify.ai/v1/audio/stream"
 MODEL = "simba-3.5"
@@ -285,30 +284,51 @@ def retry_after(error):
     return min(RATE_LIMIT_MAX_WAIT, max(0.5, wait))
 
 
-def skip_id3(resp):
-    """Read past the ID3 tag each Speechify answer opens with and return the
-    audio bytes read along the way. Only the first piece keeps its tag: one in
-    the middle of the stream is not audio, and a player may trip on it."""
-    head = resp.read(10)
-    if len(head) < 10 or not head.startswith(b"ID3"):
-        return head
-    left = (head[6] << 21) | (head[7] << 14) | (head[8] << 7) | head[9]
-    while left > 0:
-        block = resp.read(min(left, 8192))
+def audio_blocks(resp, keep_tag):
+    """Validate the first MPEG audio frame; keep metadata only at the stream's start."""
+    header = resp.read(10)
+    tag = bytearray()
+    consumed = len(header)
+    if header.startswith(b"ID3"):
+        if len(header) != 10 or any(b >= 128 for b in header[6:]):
+            raise ValueError("Speechify returned an invalid MP3 tag.")
+        size = (header[6] << 21) | (header[7] << 14) | (header[8] << 7) | header[9]
+        if keep_tag:
+            tag.extend(header)
+        if header[3] == 4 and header[5] & 0x10:
+            size += 10  # ID3v2.4 footer
+        while size:
+            block = resp.read(min(size, 8192))
+            if not block:
+                raise ValueError("Speechify returned an incomplete MP3 tag.")
+            if keep_tag:
+                tag.extend(block)
+            consumed += len(block)
+            size -= len(block)
+        header = resp.read(10)
+        consumed += len(header)
+    if not header:
+        raise ValueError("Speechify returned no audio.")
+    if (len(header) < 4 or header[0] != 0xff or header[1] & 0xe0 != 0xe0
+            or header[1] & 0x18 == 0x08 or header[1] & 0x06 == 0
+            or header[2] & 0xf0 == 0xf0 or header[2] & 0x0c == 0x0c):
+        raise ValueError("Speechify returned invalid MP3 audio.")
+    yield tag + header
+    while True:
+        block = resp.read(8192)
         if not block:
             break
-        left -= len(block)
-    return b""
+        consumed += len(block)
+        yield block
+    length = getattr(resp, "headers", {}).get("Content-Length")
+    if length is not None and consumed != int(length):
+        raise ValueError("Speechify returned incomplete audio.")
 
 
 def stream_tts(text, voice, speed, language, api_key):
-    """Stream Speechify audio for each chunk into one continuous player.
-
-    Returns (reason, unread): why synthesis stopped and the text not yet
-    spoken, or (None, "") when it all played or a Stop cut it short.
-    """
+    """Return the failure and recoverable text, or (None, "") after playback."""
     chunks = chunk_text(text)
-    played = 0  # chunks that reached the player in full
+    delivered = 0
     reason = None
     player = None
     try:
@@ -316,65 +336,52 @@ def stream_tts(text, voice, speed, language, api_key):
             req = build_request(chunk, voice, speed, language, api_key)
             retries = RATE_LIMIT_RETRIES
             while True:
-                reason = None
                 try:
                     with urllib.request.urlopen(req, timeout=60) as resp:
-                        first = b"" if player is None else skip_id3(resp)
-                        while True:
-                            block = first or resp.read(8192)
-                            first = b""
-                            if not block:
-                                break
+                        for block in audio_blocks(resp, keep_tag=player is None):
                             if player is None:
-                                # Started on the first audio, so a refused
-                                # request never leaves an empty player
-                                # printing half a line into our stderr.
                                 player = subprocess.Popen(
-                                    PLAYER_CMD, stdin=subprocess.PIPE)
+                                    PLAYER_CMD, stdin=subprocess.PIPE, pass_fds=player_lease())
                             player.stdin.write(block)
                             player.stdin.flush()
-                except urllib.error.HTTPError as e:
-                    if e.code == 429 and retries > 0:
+                    break
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 429 and retries > 0:
                         retries -= 1
-                        time.sleep(retry_after(e))
+                        delay = retry_after(exc)
+                        exc.close()
+                        time.sleep(delay)
                         continue
-                    detail = ""
                     try:
                         detail = api_error_message(
-                            e.read().decode("utf-8", "replace"))
+                            exc.read().decode("utf-8", "replace"))
                     except Exception:
-                        pass
-                    detail = " ".join(detail.split())[:300]
-                    reason = f"HTTP {e.code}: {detail}"
-                except urllib.error.URLError as e:
-                    reason = f"network error: {e.reason}"
-                break
-            if reason is not None:
-                break
-            played += 1
-        if reason is None and player is not None:
-            player.stdin.close()
-            if player.wait() > 0:
-                reason = f"The audio player failed (exit {player.returncode})."
-    except BrokenPipeError:
-        # Killed by a signal = a Stop, which takes us down with it anyway.
-        if player.wait() > 0:
-            reason = "The audio player quit unexpectedly."
+                        detail = ""
+                    finally:
+                        exc.close()
+                    raise RuntimeError(f"HTTP {exc.code}: {' '.join(detail.split())[:300]}") from exc
+            delivered += 1
+    except urllib.error.URLError as exc:
+        reason = f"network error: {exc.reason}"
     except Exception as exc:
         reason = str(exc) or type(exc).__name__
     finally:
         if player is not None:
+            # Drain previously accepted chunks even when the NEXT request failed.
+            # A decoder failure gives us no confirmed playback position, so the
+            # fallback receives the whole read in that case.
             try:
-                if player.stdin and not player.stdin.closed:
-                    player.stdin.close()
-            except Exception:
-                pass
-            if player.poll() is None:
-                player.kill()
-                player.wait()
+                player.stdin.close()
+            except OSError:
+                delivered = 0
+                reason = "The audio player quit unexpectedly."
+            status = player.wait()
+            if status != 0:
+                delivered = 0
+                reason = f"The audio player failed (exit {status})."
     if reason is None:
         return None, ""
-    return reason, "\n\n".join(chunks[played:])
+    return reason, "\n\n".join(chunks[delivered:])
 
 
 def hand_off_to_edge(text, reason):
@@ -399,10 +406,8 @@ def main():
     args = parse_args()
 
     if args["stop"]:
-        stop_existing()
-        return
+        return stop_command()
 
-    stop_existing()
     claim()
 
     try:

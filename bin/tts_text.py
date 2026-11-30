@@ -271,8 +271,26 @@ _RE_PIPE = re.compile(r"\|")
 _RE_MD_IMAGE = re.compile(r'!\[([^\]]*)\]\([^)]+\)')
 # Markdown links [text](url) -> text only
 _RE_MD_LINK = re.compile(r'\[([^\]]*)\]\([^)]+\)')
-# HTML tags
-_RE_HTML_TAG = re.compile(r'<[^>]+>')
+# Strip HTML markup, keeping comparisons and addresses written in angle brackets.
+_HTML_TAGS = (
+    "a abbr address area article aside audio b base bdi bdo blockquote body br "
+    "button canvas caption cite code col colgroup data datalist dd del details dfn "
+    "dialog div dl dt em embed fieldset figcaption figure footer form h1 h2 h3 "
+    "h4 h5 h6 head header hgroup hr html i iframe img input ins kbd label legend "
+    "li link main map mark menu meta meter nav noscript object ol optgroup option "
+    "output p picture pre progress q rp rt ruby s samp script search section select "
+    "slot small source span strong style sub summary sup table tbody td template "
+    "textarea tfoot th thead time title tr track u ul var video wbr"
+)
+_HTML_ATTRIBUTE = (
+    r"""[a-z_:][\w:.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)"""
+    r"|allowfullscreen|async|autofocus|autoplay|checked|controls|default|defer|"
+    r"disabled|download|formnovalidate|hidden|inert|ismap|itemscope|loop|multiple|"
+    r"muted|nomodule|novalidate|open|playsinline|readonly|required|reversed|selected"
+)
+_RE_HTML_TAG = re.compile(
+    r"<!--.*?-->|</?(?:" + "|".join(_HTML_TAGS.split())
+    + r")(?:(?:\s+)(?:" + _HTML_ATTRIBUTE + r"))*\s*/?>", re.I | re.S)
 # Code fences (``` optionally with language)
 _RE_CODE_FENCE = re.compile(r'```[a-zA-Z]*')
 # Heading markers at start of line (# ## ### etc)
@@ -642,7 +660,7 @@ def _format_table_for_speech(text, lang="en"):
             return f"{header} {cell.strip('#.)')}"
         return cell
 
-    def _speak_pairs(pairs):
+    def _speak_pairs(pairs, complete):
         """(column, value) pairs as "Free, no. Pro and Enterprise, yes".
         Neighbouring columns sharing a value are named together; columns
         are never reordered, so a series (Q1, Q2...) keeps its order."""
@@ -652,7 +670,7 @@ def _format_table_for_speech(text, lang="en"):
                 runs[-1][1].append(h)
             else:
                 runs.append((v, [h] if h else []))
-        if len(pairs) > 1 and len(runs) == 1 and runs[0][1]:
+        if complete and len(pairs) > 1 and len(runs) == 1 and runs[0][1]:
             return for_all.format(v=pairs[0][1])
         # A blank header names nothing: its value stands alone
         return '. '.join(f"{_join(hs)}, {v}" if hs else v for v, hs in runs)
@@ -679,7 +697,7 @@ def _format_table_for_speech(text, lang="en"):
             elif not pairs:
                 rows.append(f"{name}.")
             else:
-                said = _speak_pairs(pairs)
+                said = _speak_pairs(pairs, len(pairs) == n_cols - 1)
                 said = said[:1].upper() + said[1:]  # "Yes for all", a sentence
                 rows.append(f"{name}. {said}." if name else f"{said}.")
         if not rows:
@@ -709,7 +727,11 @@ def _format_table_for_speech(text, lang="en"):
                 i += 1
 
             if len(table_lines) >= 2:
-                headers = [c.strip() for c in table_lines[0].strip('|').split('|')]
+                def md_split(row_line):
+                    cells = row_line.removeprefix('|').removesuffix('|')
+                    return [cell.strip() for cell in cells.split('|')]
+
+                headers = md_split(table_lines[0])
 
                 # Skip separator row (e.g., |---|---|)
                 data_start = 1
@@ -717,9 +739,6 @@ def _format_table_for_speech(text, lang="en"):
                     sep = table_lines[data_start].replace('|', '').replace('-', '').replace(':', '').strip()
                     if not sep:
                         data_start = 2
-
-                def md_split(row_line):
-                    return [c.strip() for c in row_line.strip('|').split('|')]
 
                 _narrate_rows(headers, table_lines[data_start:], md_split)
                 continue
@@ -891,6 +910,8 @@ def clean_text_for_speech(text, lang="en", breaks=False, engine="edge"):
     text = _unwrap_lines(text)
     # ASCII arrows first: the HTML-tag pass would eat "<- a ->" as a tag.
     text = _RE_ASCII_ARROW.sub(PAUSE, text)
+    # Do this before file paths: the slash in a closing tag is markup.
+    text = _RE_HTML_TAG.sub('', text)
     # Tables — before pipe characters get turned into pauses, and before
     # symbols, so a ✓ cell can still be read as "yes"
     text = _format_table_for_speech(text, lang)
@@ -907,8 +928,6 @@ def clean_text_for_speech(text, lang="en", breaks=False, engine="edge"):
     text = _RE_MD_IMAGE.sub(r'\1', text)
     # Links: keep the display text
     text = _RE_MD_LINK.sub(r'\1', text)
-    # HTML tags
-    text = _RE_HTML_TAG.sub('', text)
     # Code fences
     text = _RE_CODE_FENCE.sub('', text)
     # Horizontal rules

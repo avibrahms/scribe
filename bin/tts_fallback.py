@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from tts_proc import player_lease
 
 SAY = "/usr/bin/say"
 OSASCRIPT = "/usr/bin/osascript"
@@ -91,7 +92,8 @@ def speak_with_system_voice(text, locale=None):
         f.flush()
         try:
             return subprocess.run(
-                cmd + ["-f", f.name], stdin=subprocess.DEVNULL).returncode == 0
+                cmd + ["-f", f.name], stdin=subprocess.DEVNULL,
+                pass_fds=player_lease()).returncode == 0
         except OSError:
             return False
 

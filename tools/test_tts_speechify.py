@@ -101,6 +101,9 @@ class ChunkTest(unittest.TestCase):
                          words.split())
 
 
+FRAME = b"\xff\xf3\x64\xc0" + bytes(140)
+
+
 class StreamTest(unittest.TestCase):
     def run_stream(self, responses, text="One. Two."):
         player = FakePlayer()
@@ -112,26 +115,26 @@ class StreamTest(unittest.TestCase):
         return result, player, urlopen, sleep
 
     def test_audio_reaches_the_player(self):
-        (reason, unread), player, _, _ = self.run_stream([io.BytesIO(b"mp3")])
+        (reason, unread), player, _, _ = self.run_stream([io.BytesIO(FRAME + b"mp3")])
         self.assertEqual((reason, unread), (None, ""))
-        self.assertEqual(player.stdin.getvalue(), b"mp3")
+        self.assertEqual(player.stdin.getvalue(), FRAME + b"mp3")
 
     def test_only_the_first_piece_keeps_its_id3_tag(self):
         tag = b"ID3\x04\x00\x00\x00\x00\x00\x05TAGGY"
         text = " ".join("This sentence fills a paragraph." for _ in range(20))
         self.assertEqual(len(helper.chunk_text(text)), 2)
         (reason, _), player, _, _ = self.run_stream(
-            [io.BytesIO(tag + b"one"), io.BytesIO(tag + b"two")], text)
+            [io.BytesIO(tag + FRAME + b"one"), io.BytesIO(tag + FRAME + b"two")], text)
         self.assertIsNone(reason)
-        self.assertEqual(player.stdin.getvalue(), tag + b"one" + b"two")
+        self.assertEqual(player.stdin.getvalue(), tag + FRAME + b"one" + FRAME + b"two")
 
     def test_a_piece_without_a_tag_is_played_whole(self):
         text = " ".join("This sentence fills a paragraph." for _ in range(20))
         (_, _), player, _, _ = self.run_stream(
-            [io.BytesIO(b"first piece audio"), io.BytesIO(b"second piece audio")],
+            [io.BytesIO(FRAME + b"first piece audio"), io.BytesIO(FRAME + b"second piece audio")],
             text)
         self.assertEqual(player.stdin.getvalue(),
-                         b"first piece audio" + b"second piece audio")
+                         FRAME + b"first piece audio" + FRAME + b"second piece audio")
 
     def test_used_up_allowance_hands_back_the_whole_text(self):
         body = json.dumps({"error": {"code": "payment_required",
@@ -142,11 +145,11 @@ class StreamTest(unittest.TestCase):
 
     def test_rate_limit_is_waited_out_then_read(self):
         (reason, _), player, urlopen, sleep = self.run_stream(
-            [http_error(429, "{}", {"Retry-After": "2"}), io.BytesIO(b"mp3")])
+            [http_error(429, "{}", {"Retry-After": "2"}), io.BytesIO(FRAME + b"mp3")])
         self.assertIsNone(reason)
         self.assertEqual(urlopen.call_count, 2)
         sleep.assert_called_once_with(2.0)
-        self.assertEqual(player.stdin.getvalue(), b"mp3")
+        self.assertEqual(player.stdin.getvalue(), FRAME + b"mp3")
 
     def test_rate_limit_that_lasts_gives_up(self):
         (reason, unread), _, urlopen, _ = self.run_stream(

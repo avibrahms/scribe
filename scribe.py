@@ -48,6 +48,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import rumps
@@ -109,10 +110,10 @@ from scribe_core import (
     effective_tts_voice,
     sync_speak_settings,
     transcribe,
-    TranscriptionError,
     save_unsent_recording,
     list_unsent_recordings,
     unsent_recorded_at,
+    unsent_language,
     transcribe_unsent,
     mark_recovered,
     wav_duration_ms,
@@ -125,6 +126,9 @@ from AppKit import (
     NSApplicationActivationPolicyRegular,
     NSPasteboard,
     NSPasteboardTypeString,
+    NSWorkspace,
+    NSWorkspaceWillSleepNotification,
+    NSWorkspaceSessionDidResignActiveNotification,
     NSSound,
 )
 from contextlib import contextmanager
@@ -134,6 +138,9 @@ from Quartz import (
     CGEventTapCreate,
     CGEventTapEnable,
     CGEventGetFlags,
+    CGEventSourceKeyState,
+    kCGEventSourceStateHIDSystemState,
+    CGPreflightPostEventAccess,
     CGEventGetIntegerValueField,
     CGEventMaskBit,
     CGEventCreateKeyboardEvent,
@@ -164,14 +171,6 @@ EDGE_TTS_STREAM = Path.home() / "bin" / "edge-tts-stream"
 SPEECHIFY_TTS_STREAM = Path.home() / "bin" / "speechify-tts-stream"
 # Written by whichever helper is reading, removed when it ends.
 TTS_PID_FILE = Path.home() / ".config" / "speak-selection" / "speak.pid"
-# Every process a read can leave behind, as one pattern for one pkill.
-_TTS_STRAY_PATTERN = "|".join((
-    "edge-tts-stream --(stdin|text)",
-    "speechify-tts-stream --(stdin|text)",
-    "/opt/homebrew/bin/play -t mp3",
-    "scribe-say-",  # the Mac-voice fallback's text file (tts_fallback)
-))
-
 # Both helpers explain a failed synthesis in one "[…-tts] reason" stderr line.
 _RE_TTS_HELPER_ERROR = re.compile(r"^\[(?:edge|speechify)-tts\] (.+)$", re.M)
 _TTS_ENGINE_NAMES = {"speechify": "Speechify", "edge": "Microsoft Edge"}
@@ -275,10 +274,28 @@ def _foreground_app():
 
 # ---------- helpers: pasteboard / paste -----------------------------------
 
+_pasteboard_lock = threading.RLock()
+
+
+def _set_clipboard_text(pb, text: str) -> None:
+    if not pb.setString_forType_(text, NSPasteboardTypeString):
+        raise RuntimeError("Could not write to the clipboard")
+
+
 def copy_to_pasteboard(text: str) -> None:
-    pb = NSPasteboard.generalPasteboard()
-    pb.clearContents()
-    pb.setString_forType_(text, NSPasteboardTypeString)
+    with _pasteboard_lock:
+        pb = NSPasteboard.generalPasteboard()
+        pb.clearContents()
+        _set_clipboard_text(pb, text)
+
+
+def _copy_with_notice(text: str, title: str, message: str) -> None:
+    try:
+        copy_to_pasteboard(text)
+    except Exception as exc:
+        rumps.notification("Could not copy transcript", "", str(exc))
+    else:
+        rumps.notification(title, "", message)
 
 
 def post_cmd_v() -> None:
@@ -436,13 +453,10 @@ def _apply_voice_tokens(text: str) -> str:
     Applied in insertion order — longer phrases first — so "forward
     slash" wins over "slash", etc.
     """
-    original = text
     for pattern, char in _VOICE_PATTERNS:
         # Replacement goes through a lambda so backreferences like `\1`
         # and a literal `\` in `char` aren't interpreted by re.sub.
         text = pattern.sub(lambda _m, c=char: c, text)
-    if text != original:
-        print(f"[voice-tokens] {original!r} → {text!r}", file=sys.stderr)
     return text
 
 
@@ -459,22 +473,50 @@ def paste_text(text: str) -> None:
     This means after dictation finishes, ⌘V in any other app still pastes
     whatever the user had on their clipboard before dictating.
     """
-    snapshot = _snapshot_pasteboard()
-    try:
-        copy_to_pasteboard(text)
-        # Tiny delay so the pasteboard is ready before the key event lands.
-        time.sleep(0.03)
-        post_cmd_v()
-        # Give the receiving app time to actually read the pasteboard
-        # before we restore the original contents. 250ms is enough for
-        # every app I've tested; slow Electron apps may need more.
-        time.sleep(0.25)
-    finally:
+    if not CGPreflightPostEventAccess():
+        raise PermissionError("Grant Scribe Accessibility access for automatic paste")
+    with _pasteboard_lock:
+        pb = NSPasteboard.generalPasteboard()
+        before = int(pb.changeCount())
+        snapshot = _snapshot_pasteboard()
+        if int(pb.changeCount()) != before:
+            raise RuntimeError("Clipboard changed while preparing the paste")
+        change = int(pb.clearContents())
         try:
-            _restore_pasteboard(snapshot)
-        except Exception as exc:
-            # Never let clipboard-restore failure break dictation.
-            print(f"[pasteboard] restore failed: {exc}", file=sys.stderr)
+            _set_clipboard_text(pb, text)
+            time.sleep(0.03)
+            if int(pb.changeCount()) != change:
+                raise RuntimeError("Clipboard changed before the transcript could be pasted")
+            post_cmd_v()
+            time.sleep(0.25)
+        finally:
+            if int(pb.changeCount()) == change:
+                _restore_pasteboard(snapshot)
+
+
+def _redact_legacy_transcripts(path: Path) -> None:
+    """Overwrite only legacy transcript records, preserving the live log inode and appends."""
+    try:
+        log = path.open("r+b")
+    except FileNotFoundError:
+        return
+    with log:
+        end = os.fstat(log.fileno()).st_size
+        while log.tell() < end:
+            offset = log.tell()
+            line = log.readline(end - offset)
+            if line.startswith(b"[voice-tokens] "):
+                # Fixed-size positional writes leave concurrent stdout/stderr writers
+                # and their offsets alone. repr() escaped newlines in the original.
+                size = len(line.rstrip(b"\r\n"))
+                marker = b"[redacted]"
+                remaining = memoryview(marker.ljust(size))
+                while remaining:
+                    written = os.pwrite(log.fileno(), remaining, offset)
+                    if not written:
+                        raise OSError("Could not redact the dictation log")
+                    offset += written
+                    remaining = remaining[written:]
 
 
 # ---------- Hotkey watcher (runs on a background thread) ------------------
@@ -497,6 +539,11 @@ HOTKEYS: dict[str, tuple[int, int, str]] = {
     "right_shift":   (60, _FLAG_SHIFT,   "Right ⇧ Shift"),
     "right_control": (62, _FLAG_CONTROL, "Right ⌃ Control"),
     "fn":            (63, _FLAG_FN,      "Fn / 🌐 Globe"),
+}
+# Keycode -> (this side, either side), from IOKit's NX_DEVICE*KEYMASK.
+_MODIFIER_SIDES = {
+    61: (0x40, 0x60), 58: (0x20, 0x60), 54: (0x10, 0x18),
+    60: (0x04, 0x06), 62: (0x2000, 0x2001),
 }
 DEFAULT_HOTKEY = "right_option"
 
@@ -559,16 +606,31 @@ class HotkeyWatcher:
 
     def set_hotkey(self, hotkey_id: str) -> None:
         keycode, mask, label = HOTKEYS.get(hotkey_id, HOTKEYS[DEFAULT_HOTKEY])
+        self.release()
         self._keycode = keycode
         self._mask = mask
         self._label = label
         self._pressed = False  # drop any stuck state
+
+    def release(self) -> None:
+        if self._pressed:
+            self._pressed = False
+            self._on_change(False)
 
     @property
     def label(self) -> str:
         return self._label
 
     def start(self) -> None:
+        # A key released while asleep or while switching users may never
+        # generate an up event in this session. End capture before leaving.
+        center = NSWorkspace.sharedWorkspace().notificationCenter()
+        self._session_observers = [
+            center.addObserverForName_object_queue_usingBlock_(
+                name, None, None, lambda _notice: self.release())
+            for name in (NSWorkspaceWillSleepNotification,
+                         NSWorkspaceSessionDidResignActiveNotification)
+        ]
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -598,11 +660,29 @@ class HotkeyWatcher:
                               file=sys.stderr)
                 return event
 
+            if (self._pressed and event_type in (kCGEventFlagsChanged, kCGEventKeyDown)
+                    and not (CGEventGetFlags(event) & self._mask)
+                    and not CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, self._keycode)):
+                # A missed up can also happen without a tap-disable event. A
+                # scripted paste supplies its own flags, so verify the real key
+                # before treating an unrelated event as proof of release.
+                self.release()
+
             if event_type == kCGEventFlagsChanged:
                 kc = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode)
                 if kc == self._keycode:
                     flags = CGEventGetFlags(event)
-                    pressed_now = bool(flags & self._mask)
+                    # The public modifier flag stays on while either side is held.
+                    # Prefer the event-time side bits from IOLLEvent.h. Drivers
+                    # that omit them fall back to the specific physical key.
+                    side = _MODIFIER_SIDES.get(kc)
+                    if side is None or not flags & self._mask:
+                        pressed_now = bool(flags & self._mask)
+                    elif flags & side[1]:
+                        pressed_now = bool(flags & side[0])
+                    else:
+                        pressed_now = bool(CGEventSourceKeyState(
+                            kCGEventSourceStateHIDSystemState, kc))
                     if pressed_now != self._pressed:
                         self._pressed = pressed_now
                         self._on_change(pressed_now)
@@ -635,6 +715,8 @@ class HotkeyWatcher:
                 "Grant 'Input Monitoring' to this app in System Settings.",
                 file=sys.stderr,
             )
+            if self._on_tap_silent is not None:
+                self._on_tap_silent(tap_failed=True)
             return
         self._tap = tap
         source = CFMachPortCreateRunLoopSource(None, tap, 0)
@@ -667,6 +749,12 @@ class _MenuOpenWatcher(NSObject):
 
 # ---------- rumps app -----------------------------------------------------
 
+@dataclass(eq=False)
+class _Dictation:
+    language: str
+    released: threading.Event = field(default_factory=threading.Event)
+
+
 class ScribeApp(rumps.App):
     IDLE_TITLE = "🎙"
     # Shown from the key press until the microphone has actually delivered
@@ -679,35 +767,17 @@ class ScribeApp(rumps.App):
     def __init__(self) -> None:
         super().__init__(ScribeApp.IDLE_TITLE, quit_button=None)
 
-        # One Recorder instance per recording — prevents a hung
-        # Pa_CloseStream on the previous clip from contaminating the next
-        # one. The "active" one lives here between _start_recording and
-        # _finalize; it is None the rest of the time.
-        self._active_recorder: Recorder | None = None
-        self.recording = False
-        # _opening: a background thread is inside sd.InputStream(...).start(),
-        # which calls PortAudio's Pa_OpenStream. That call can block forever
-        # on macOS if the audio device was just yanked (AirPods/USB mic swap)
-        # or CoreAudio is in a bad state. We MUST NOT run it on the main
-        # thread — doing so freezes the whole menubar UI with no way out.
-        # _pending_stop: user released the hotkey before the stream finished
-        # opening. When the open completes we should immediately tear it down
-        # instead of recording.
-        self._opening = False
-        self._pending_stop = False
-        # True when the previous recording's Pa_CloseStream timed out and
-        # left PortAudio holding the audio device. If we don't reset the
-        # library before the next Pa_OpenStream, that call will hang too
-        # — the exact failure that leaves self._opening stuck True and
-        # the FN key doing nothing until the app is relaunched.
-        self._pa_needs_reset = False
-        self._rec_lock = threading.Lock()
         self._lang = load_stt_language("en")
-
-        # Push-to-talk press/release events, handled off the main thread by a
-        # single worker so ordering is preserved. See _on_fn_change.
-        self._rec_events: "queue.Queue[bool]" = queue.Queue()
-        threading.Thread(target=self._rec_event_loop, daemon=True).start()
+        self._rec_lock = threading.Lock()
+        self._held_clip: _Dictation | None = None
+        self._latest_clip: _Dictation | None = None
+        self._quitting = False
+        self._captures = queue.Queue()
+        self._deliveries = queue.Queue()
+        # Capture may open slowly. Keep releases immediately observable and
+        # serialize hardware access separately from ordered network delivery.
+        threading.Thread(target=self._capture_loop, daemon=True).start()
+        threading.Thread(target=self._delivery_loop, daemon=True).start()
 
         # Background retry of recordings saved when transcription failed.
         self._recover_lock = threading.Lock()
@@ -738,7 +808,7 @@ class ScribeApp(rumps.App):
         # sys.stdin.read()) is invisible to `--stop` forever. Holding the
         # Popen lets the Stop button kill the process group directly.
         self._tts_proc: subprocess.Popen | None = None
-        self._tts_lock = threading.Lock()
+        self._tts_lock = threading.RLock()
 
         self.current_voice = load_voice()
         self.tts_engine = load_tts_engine()
@@ -764,7 +834,11 @@ class ScribeApp(rumps.App):
 
         # Reconcile the helpers' settings.json with our config before the
         # first ⌃D can fire, so hotkey and menu always agree.
-        sync_speak_settings()
+        try:
+            sync_speak_settings()
+        except (OSError, ValueError) as exc:
+            detail = str(exc)
+            callAfter(lambda: rumps.notification("Read-aloud settings unavailable", "", detail))
 
         self._build_menu()
         self._refresh_autodetect_marks()
@@ -1287,8 +1361,7 @@ class ScribeApp(rumps.App):
 
     def _make_copy_cb(self, text: str):
         def cb(_sender: rumps.MenuItem) -> None:
-            copy_to_pasteboard(text)
-            rumps.notification("Copied", "", text[:90])
+            _copy_with_notice(text, "Copied", text[:90])
         return cb
 
     def _make_hotkey_cb(self, hotkey_id: str):
@@ -1309,8 +1382,7 @@ class ScribeApp(rumps.App):
         if not rows:
             rumps.notification("History empty", "", "")
             return
-        copy_to_pasteboard(rows[0]["text"])
-        rumps.notification("Copied last", "", rows[0]["text"][:90])
+        _copy_with_notice(rows[0]["text"], "Copied last", rows[0]["text"][:90])
 
     def on_paste_last_menu(self, _sender) -> None:
         """Menu-click equivalent of ⌃⌘V. Runs on the main thread already."""
@@ -1318,14 +1390,9 @@ class ScribeApp(rumps.App):
         if not rows:
             rumps.notification("Nothing to paste", "", "History is empty.")
             return
-        copy_to_pasteboard(rows[0]["text"])
-        # From the menu we can't reliably paste into the previously-focused
-        # field, so just copy and tell the user.
-        rumps.notification(
-            "Copied to clipboard",
-            "",
-            "⌘V to paste it wherever you want.",
-        )
+        # Menu focus prevents reliable delivery to the previous field.
+        _copy_with_notice(rows[0]["text"], "Copied to clipboard",
+                          "⌘V to paste it wherever you want.")
 
     def _on_paste_last_shortcut(self) -> None:
         """
@@ -1351,7 +1418,10 @@ class ScribeApp(rumps.App):
         # Small delay so the user's ⌃⌘V keyup is fully processed before we
         # synthesize ⌘V — otherwise the modifier state can bleed through.
         time.sleep(0.05)
-        paste_text(rows[0]["text"])
+        try:
+            paste_text(rows[0]["text"])
+        except Exception as exc:
+            callAfter(rumps.notification, "Could not paste last transcript", "", str(exc))
 
     def on_open_history_file(self, _sender) -> None:
         if not HISTORY_FILE.exists():
@@ -1386,7 +1456,7 @@ class ScribeApp(rumps.App):
         while True:
             time.sleep(self._AUTO_RECOVER_TICK)
             try:
-                if self.recording or not groq_api_key():
+                if self._held_clip is not None or not groq_api_key():
                     continue
                 now = time.monotonic()
                 files = [f for f in list_unsent_recordings()
@@ -1398,21 +1468,25 @@ class ScribeApp(rumps.App):
 
     def _recover_unsent(self, files, auto: bool) -> None:
         """Caller holds self._recover_lock; released here."""
-        done, failed = 0, []
-        lang = None if self._lang == "auto" else self._lang
+        done, empty, failed = 0, 0, []
+        default_lang = None if self._lang == "auto" else self._lang
         try:
             for path in files:
                 try:
-                    wav = path.read_bytes()
+                    lang = unsent_language(path, default_lang)
                     text = _apply_voice_tokens(
                         transcribe_unsent(path, lang)).strip()
-                    if text and not is_garbage(text):
-                        append_history(text, wav_duration_ms(wav),
-                                       unsent_recorded_at(path))
+                    has_speech = bool(text) and not is_garbage(text)
+                    if has_speech:
+                        append_history(text, wav_duration_ms(path.read_bytes()),
+                                       unsent_recorded_at(path), recording_id=path.stem)
                     mark_recovered(path)
+                    if has_speech:
+                        done += 1
+                    else:
+                        empty += 1
                     self._recover_fails.pop(path.name, None)
                     self._recover_next.pop(path.name, None)
-                    done += 1
                 except Exception as exc:
                     print(f"[recover] {path.name}: {exc}", file=sys.stderr)
                     failed.append(path.name)
@@ -1423,12 +1497,14 @@ class ScribeApp(rumps.App):
                     self._recover_next[path.name] = time.monotonic() + wait
         finally:
             self._recover_lock.release()
-        if auto and not done:
+        if auto and not (done or empty):
             return   # still offline: stay quiet, try again later
         msg = f"{done} recording(s) transcribed into History."
+        if empty:
+            msg += f" {empty} contained no recognized speech."
         if failed:
             msg += f" {len(failed)} still failing, will retry."
-        title = "Saved recording transcribed" if auto else "Recovery finished"
+        title = "Recovery finished"
 
         def ui() -> None:
             self._refresh_history_menu()
@@ -1443,7 +1519,11 @@ class ScribeApp(rumps.App):
                 ok="Clear", cancel="Cancel",
             )
         if resp == 1:
-            clear_history()
+            try:
+                clear_history()
+                _redact_legacy_transcripts(APP_DIR / "menubar.log")
+            except OSError as exc:
+                rumps.notification("Could not finish clearing history", "", str(exc))
             self._refresh_history_menu()
 
     def _make_perm_cb(self, pane: str):
@@ -1454,44 +1534,10 @@ class ScribeApp(rumps.App):
         return cb
 
     def _on_tap_reenabled(self) -> None:
-        """
-        Fired from the tap thread after macOS disabled our event tap
-        (timeout / sleep-wake / fast user switch) and we re-armed it.
+        # Finish the captured audio even if a disabled tap missed the release.
+        self._on_fn_change(False)
 
-        If a push-to-talk recording was in flight, its key-release was
-        dropped while the tap was dead — without recovery, self.recording
-        stays True forever, the icon stays 🔴, and subsequent presses hit
-        the `if self.recording` early-return in _start_recording. Tear
-        the in-flight recording down and return to idle.
-        """
-        callAfter(self._force_cancel_recording)
-
-    def _force_cancel_recording(self) -> None:
-        """
-        Discard any in-flight recording and reset the UI. Used when we
-        know we've lost the key-release event. Must run on the main
-        thread (touches rumps UI state).
-        """
-        rec: Recorder | None = None
-        with self._rec_lock:
-            if self._opening:
-                # Stream hasn't finished opening — let the opener thread
-                # tear it down when it completes, same path as a rapid
-                # press+release.
-                self._pending_stop = True
-                return
-            if not self.recording:
-                return
-            self.recording = False
-            rec = self._active_recorder
-            self._active_recorder = None
-        if rec is not None:
-            threading.Thread(
-                target=self._discard_stream, args=(rec,), daemon=True,
-            ).start()
-        self._back_to_idle("Recovered — hotkey ready")
-
-    def _on_tap_silent(self) -> None:
+    def _on_tap_silent(self, tap_failed=False) -> None:
         """
         Called from the tap thread after 20s of silence.
 
@@ -1516,6 +1562,8 @@ class ScribeApp(rumps.App):
                 kIOHIDRequestTypeListenEvent,
             )
             if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == 0:
+                if tap_failed:
+                    callAfter(setattr, self.status_item, "title", "Keyboard listener unavailable — reopen Scribe")
                 return
         except Exception:
             # If the API isn't importable on this macOS/pyobjc version,
@@ -1596,28 +1644,38 @@ class ScribeApp(rumps.App):
         threading.Thread(target=self._stop_reading, daemon=True).start()
 
     def _read_selected_text(self) -> None:
-        snapshot = _snapshot_pasteboard()
-        pb = NSPasteboard.generalPasteboard()
-        before_change = int(pb.changeCount())
+        if not CGPreflightPostEventAccess():
+            callAfter(rumps.notification, "Cannot copy the selection", "",
+                      "Grant Scribe Accessibility access to read selected text.")
+            return
         text = ""
-        try:
+        with _pasteboard_lock:
+            pb = NSPasteboard.generalPasteboard()
+            before_change = int(pb.changeCount())
+            snapshot = _snapshot_pasteboard()
+            if int(pb.changeCount()) != before_change:
+                callAfter(rumps.notification, "Could not copy the selection", "",
+                          "The clipboard changed while Scribe prepared to copy.")
+                return
+            copied_change = None
             post_cmd_c()
-            # Wait for the copy itself: most apps answer within a few
-            # milliseconds, a slow one may need half a second. Some clear
-            # the pasteboard first and fill it a moment later.
-            deadline = time.monotonic() + _COPY_WAIT_S
-            while time.monotonic() < deadline:
-                if int(pb.changeCount()) != before_change:
-                    text = _pasteboard_text().strip()
-                    if text:
-                        break
-                time.sleep(0.01)
-        finally:
             try:
-                _restore_pasteboard(snapshot)
-            except Exception as exc:
-                print(f"[pasteboard] restore failed after read selection: {exc}",
-                      file=sys.stderr)
+                deadline = time.monotonic() + _COPY_WAIT_S
+                while time.monotonic() < deadline:
+                    change = int(pb.changeCount())
+                    if change != before_change:
+                        if copied_change is not None and change != copied_change:
+                            break  # another copy superseded this selection
+                        copied_change = change
+                        text = _pasteboard_text().strip()
+                        if text:
+                            break
+                    time.sleep(0.01)
+            finally:
+                # No change means the active app ignored Copy. A non-text
+                # selection can still claim the board and needs restoring.
+                if copied_change is not None and int(pb.changeCount()) == copied_change:
+                    _restore_pasteboard(snapshot)
         if not text:
             callAfter(lambda: rumps.notification(
                 "No selected text", "", "Select text first, then choose Read selected text."
@@ -1675,22 +1733,22 @@ class ScribeApp(rumps.App):
             cmd += ["--speed", str(self.speechify_speed)]
 
         # Replace any playback we already own before starting a new one.
-        self._kill_tts_proc()
         proc = None
         try:
             # start_new_session: the child is its own session/group leader
             # from birth, so Stop can killpg(child.pid) at any moment —
             # including the window before the helper registers itself —
             # without ever touching Scribe's own process group.
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                start_new_session=True,
-                env=env,
-            )
             with self._tts_lock:
+                self._kill_tts_proc()
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                    env=env,
+                )
                 self._tts_proc = proc
             # Drains stderr (so the pipe can never fill and wedge the child)
             # and reports a helper that failed on its own.
@@ -1713,7 +1771,9 @@ class ScribeApp(rumps.App):
         except Exception as exc:
             msg = str(exc)[:160]
             print(f"[tts] start failed: {exc}", file=sys.stderr)
-            self._kill_tts_proc()
+            with self._tts_lock:
+                if proc is not None and proc is self._tts_proc:
+                    self._kill_tts_proc()
             callAfter(lambda: rumps.notification(
                 "Read aloud failed", "", msg
             ))
@@ -1750,70 +1810,38 @@ class ScribeApp(rumps.App):
         True when there was one to kill."""
         with self._tts_lock:
             proc = self._tts_proc
+            if proc is None or proc.poll() is not None:
+                self._tts_proc = None
+                return False
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=0.5)
+            except ProcessLookupError:
+                self._tts_proc = None
+                return False
             self._tts_proc = None
-        if proc is None or proc.poll() is not None:
-            return False
-        # Spawned with start_new_session=True, so pgid == proc.pid and the
-        # group is guaranteed not to be ours.
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-        try:
-            proc.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-            try:
-                proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                pass
-        return True
+            return True
 
     def _stop_reading(self) -> None:
-        # ⌃S reaches this from every app, mostly while nothing is being
-        # read: each step first looks whether there is anything for it to
-        # stop, and only a Stop that stopped something says so.
-        # Three independent kill paths — any one alone silences playback,
-        # so the Stop button works even when the others are broken.
-        # 1. The child we spawned: direct group kill, no PID-file involved.
-        stopped = self._kill_tts_proc()
-        # 2. The helpers' shared PID file — catches speech started by anything
-        #    other than this app. Both helpers write the same file, so one
-        #    --stop kills the active playback group, whichever engine it is.
-        if TTS_PID_FILE.exists():
-            for helper in (EDGE_TTS_STREAM, SPEECHIFY_TTS_STREAM):
-                if not helper.exists():
-                    continue
-                stopped = True
-                try:
-                    subprocess.run(
-                        [str(helper), "--stop"],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=2,
-                        check=False,
-                    )
-                except Exception as exc:
-                    print(f"[tts] --stop failed: {exc}", file=sys.stderr)
-                break
-        # 3. Last resort: sweep stray TTS processes by command line. The
-        #    patterns include the mode flag so a --stop helper can never
-        #    match, and pkill never matches itself.
         try:
-            swept = subprocess.run(
-                ["pkill", "-9", "-f", _TTS_STRAY_PATTERN],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=2,
-                check=False,
-            ).returncode == 0
-        except Exception:
-            swept = False
-        if stopped or swept:
-            callAfter(lambda: rumps.notification("Reading stopped", "", ""))
+            with self._tts_lock:
+                stopped = self._kill_tts_proc()
+                if TTS_PID_FILE.exists():
+                    # Use this version's ownership verifier even if an older
+                    # helper is still installed in the user's bin directory.
+                    helper = APP_DIR / "bin" / "edge-tts-stream"
+                    result = subprocess.run([str(helper), "--stop"], capture_output=True,
+                                            timeout=5, check=True)
+                    stopped = stopped or result.stdout.strip() == b"stopped"
+        except (OSError, subprocess.SubprocessError) as exc:
+            callAfter(rumps.notification, "Could not stop reading", "", str(exc))
+            return
+        if stopped:
+            callAfter(rumps.notification, "Reading stopped", "", "")
 
     def on_test_voice(self, _sender) -> None:
         threading.Thread(target=self._speak_test, daemon=True).start()
@@ -1836,328 +1864,152 @@ class ScribeApp(rumps.App):
         self._speak_text(f"This is {name}. {sample}")
 
     def _quit(self, _sender) -> None:
-        rumps.quit_application()
+        with self._rec_lock:
+            if self._quitting:
+                return
+            self._quitting = True
+            if self._held_clip is not None:
+                self._held_clip.released.set()
+                self._held_clip = None
+        self.status_item.title = "Finishing dictations before quitting…"
 
-    # -- dictation flow ---------------------------------------------------
+        def finish():
+            self._captures.join()
+            self._deliveries.join()
+            try:
+                self._kill_tts_proc()
+            finally:
+                callAfter(rumps.quit_application)
+        threading.Thread(target=finish, daemon=True).start()
 
     def _on_fn_change(self, pressed: bool) -> None:
-        """
-        Called from the event-tap thread on every press/release of the
-        push-to-talk key. Must return immediately: macOS disables an event
-        tap whose callback runs long.
+        # The event tap never opens a device or waits on a network request.
+        with self._rec_lock:
+            if self._quitting:
+                return
+            if pressed:
+                if self._held_clip is not None:
+                    return
+                clip = _Dictation(self._lang)
+                self._held_clip = self._latest_clip = clip
+                self._show_clip(clip, self.OPENING_TITLE, "Opening mic… start speaking at 🔴")
+                self._captures.put(clip)
+            elif self._held_clip is not None:
+                self._held_clip.released.set()
+                self._held_clip = None
 
-        These used to be handed to the main thread with callAfter, which put
-        AppKit between the key press and Pa_OpenStream — the mic could not
-        start until the run loop got round to us, however busy the menubar
-        was. Nothing about opening an audio device needs the main thread, so
-        it now runs on our own worker and only the UI is marshalled.
+    def _show_clip(self, clip: _Dictation, icon: str, status: str) -> None:
+        def ui():
+            if clip is self._latest_clip and not self._quitting:
+                self.title = icon
+                self.status_item.title = status
+        callAfter(ui)
 
-        One worker, fed by a queue, rather than a thread per event: press and
-        release MUST be handled in the order they happened. Two threads
-        racing could let the release run first, find nothing recording, and
-        return — leaving the mic live with no way to stop it.
-        """
-        self._rec_events.put(pressed)
-
-    def _rec_event_loop(self) -> None:
+    def _capture_loop(self) -> None:
         while True:
-            pressed = self._rec_events.get()
+            clip = self._captures.get()
             try:
-                if pressed:
-                    self._start_recording()
-                else:
-                    self._stop_recording()
+                self._capture(clip)
             except Exception as exc:
-                print(f"[rec] event {pressed}: {exc}", file=sys.stderr)
+                detail = str(exc)
+                print(f"[rec] {detail}", file=sys.stderr)
+                self._show_clip(clip, self.IDLE_TITLE, "Microphone error")
+                callAfter(rumps.notification, "Microphone error", "", detail)
+            finally:
+                self._captures.task_done()
 
-    def _start_recording(self) -> None:
-        # Recording worker thread. Must return FAST so the matching release
-        # isn't held up — never call Pa_OpenStream here.
-        with self._rec_lock:
-            if self.recording or self._opening:
-                return
-            self._opening = True
-            self._pending_stop = False
-            # Fresh Recorder per recording: an old hung stop() from the
-            # previous clip cannot race with this one.
-            rec = Recorder()
-            self._active_recorder = rec
-        threading.Thread(
-            target=self._open_stream_worker, args=(rec,), daemon=True,
-        ).start()
-        # UI last, and on the main thread where AppKit requires it. The mic
-        # is already opening by now; a congested run loop can delay the icon
-        # but no longer delays the recording itself.
-        # Not 🔴 yet: that waits for _open_stream_worker to confirm audio is
-        # arriving. Showing it here used to claim "recording" for seconds
-        # before the mic was open — or for a whole dictation when it never
-        # opened at all.
-        def _ui() -> None:
-            self.title = ScribeApp.OPENING_TITLE
-            self.status_item.title = "Opening mic… start speaking at 🔴"
-        callAfter(_ui)
-
-    def _open_stream_worker(self, rec: Recorder) -> None:
-        """
-        Opens the audio stream off the main thread. Pa_OpenStream can hang
-        indefinitely when PortAudio is in a bad state — especially after
-        a previous Pa_CloseStream orphaned its stream. Two defenses:
-
-        1. If the previous recording ended badly, make sure a healthy
-           capture child is standing by before trying to open.
-        2. A real watchdog: if opening doesn't complete in time, we
-           give up, reset app state (self._opening, self._active_recorder)
-           so the NEXT FN press is accepted, and let the zombie open
-           finish eventually in the background. Without this reset, the
-           user has to relaunch the whole app.
-        """
-        # Must exceed the record service's own start budget
-        # (START_TIMEOUT + a SIGKILL reap), or this watchdog aborts a start
-        # that the service was about to complete — the caller sees "mic
-        # stuck" for what was only a cold CoreAudio open.
-        OPEN_TIMEOUT = 18.0
-
-        # Defense 1: recover from a previous bad ending.
-        #
-        # This used to call reset_portaudio(), which has been a documented
-        # no-op ever since PortAudio moved into the child — so the log line
-        # claiming a reset was reporting work that never happened, on the
-        # exact path being investigated. The real recovery is making sure a
-        # live child exists; SIGKILLing the old one is what frees the device.
-        if self._pa_needs_reset:
-            self._pa_needs_reset = False
-            prewarm_recorder()
-
-        opened = threading.Event()
-        aborted = threading.Event()
-
-        def _watchdog() -> None:
-            if opened.wait(OPEN_TIMEOUT):
-                return
-            # Pa_OpenStream is hung. Give up on this attempt so the app
-            # doesn't stay stuck. The zombie thread may complete later;
-            # we handle that race below.
-            aborted.set()
-            with self._rec_lock:
-                if self._active_recorder is rec:
-                    self._opening = False
-                    self._pending_stop = False
-                    self._active_recorder = None
-                    # PortAudio is clearly wedged — force a reset before
-                    # the user's next attempt.
-                    self._pa_needs_reset = True
-            callAfter(lambda: rumps.notification(
-                "Scribe: mic stuck",
-                "Audio device didn't respond",
-                "Recording aborted. Try again — if it keeps failing, "
-                "switch your input device in System Settings → Sound.",
-            ))
-            callAfter(lambda: self._back_to_idle("Mic stuck — try again"))
-        threading.Thread(target=_watchdog, daemon=True).start()
-
-        err: Exception | None = None
-        try:
-            rec.start()
-        except Exception as exc:
-            err = exc
-            print(f"[rec start] {exc}", file=sys.stderr)
-        opened.set()
-
-        with self._rec_lock:
-            # Race: the watchdog fired already and moved on. We are now
-            # a zombie — discard whatever stream we just opened (may
-            # hang its own close, but that's off the hot path).
-            if aborted.is_set() or self._active_recorder is not rec:
-                threading.Thread(
-                    target=self._discard_stream, args=(rec,), daemon=True,
-                ).start()
-                return
-            self._opening = False
-            if err is not None:
-                self._pending_stop = False
-                self._active_recorder = None
-                callAfter(lambda: rumps.notification(
-                    "Microphone error", "", str(err)[:180] or
-                    "Allow microphone access to Scribe in System Settings.",
-                ))
-                callAfter(lambda: self._back_to_idle("Mic error"))
-                return
-            if self._pending_stop:
-                # User let go of the hotkey before the stream finished
-                # opening — tear it down silently and bail.
-                self._pending_stop = False
-                self._active_recorder = None
-                threading.Thread(
-                    target=self._discard_stream, args=(rec,), daemon=True,
-                ).start()
-                callAfter(lambda: self._back_to_idle("Too short — ignored"))
-                return
-            self.recording = True
-            # Queued while still holding the lock, so a release that follows
-            # can only queue its own UI update after this one.
-            hk_label = HOTKEYS[self.hotkey_id][2]
-            def _ui() -> None:
-                self.title = ScribeApp.REC_TITLE
-                self.status_item.title = f"Listening… release {hk_label} to paste"
-            callAfter(_ui)
-
-    def _discard_stream(self, rec: Recorder) -> None:
-        """Close a stream we no longer want, without transcribing."""
-        try:
-            rec.stop()
-        except Exception as exc:
-            print(f"[rec discard] {exc}", file=sys.stderr)
-        # If the close got orphaned, the audio device is still held by
-        # the zombie stream — flag PortAudio for reset before the next
-        # open so Pa_OpenStream doesn't hang.
-        if getattr(rec, "orphaned", False):
-            with self._rec_lock:
-                self._pa_needs_reset = True
-
-    def _stop_recording(self) -> None:
-        with self._rec_lock:
-            if self._opening:
-                # Stream hasn't finished opening yet. Mark for cancellation;
-                # the opener thread will tear it down when it completes.
-                self._pending_stop = True
-                return
-            if not self.recording:
-                return
-            self.recording = False
-            rec = self._active_recorder
-            self._active_recorder = None
-        if rec is None:
-            # Shouldn't happen, but guard anyway.
-            self._back_to_idle("Idle")
+    def _capture(self, clip: _Dictation) -> None:
+        if clip.released.is_set():
+            self._show_clip(clip, self.IDLE_TITLE, "Released before the microphone was ready")
             return
-        # Run transcription on a worker thread — we don't block the UI.
-        # This method no longer runs on the main thread, so the AppKit
-        # updates have to be marshalled explicitly.
-        def _ui() -> None:
-            self.title = ScribeApp.BUSY_TITLE
-            self.status_item.title = "Transcribing…"
-        callAfter(_ui)
-        threading.Thread(
-            target=self._finalize, args=(rec,), daemon=True,
-        ).start()
-
-    def _finalize(self, rec: Recorder) -> None:
-        """
-        Close the stream, transcribe, save to history, paste.
-
-        CRITICAL: this whole method runs in a try/finally so _back_to_idle
-        ALWAYS fires — the menubar can never get stuck on "Transcribing…".
-        History is saved BEFORE paste so a paste crash can never lose a
-        transcript. rec.stop() has a hard timeout inside scribe_core so
-        a hung Pa_CloseStream never blocks this thread forever.
-        """
-        status = "Ready"
+        rec = Recorder()
+        rec.start()  # the shared capture service bounds open/stop times
+        ready_while_held = not clip.released.is_set()
         try:
+            if ready_while_held:
+                label = HOTKEYS[self.hotkey_id][2]
+                self._show_clip(clip, self.REC_TITLE, f"Listening… release {label} to paste")
+                clip.released.wait()
+                self._show_clip(clip, self.BUSY_TITLE, "Transcribing…")
+        finally:
+            # Always release the device, even if the UI failed. During a cold
+            # open the child can capture buffers after the key is already up.
+            wav, duration = rec.stop()
+        if ready_while_held:
+            self._deliveries.put((clip, rec, wav, duration))
+        else:
+            self._show_clip(clip, self.IDLE_TITLE, "Released before the microphone was ready")
+        prewarm_recorder()
+
+    def _delivery_loop(self) -> None:
+        while True:
+            clip, rec, wav, duration = self._deliveries.get()
             try:
-                wav, dur_ms = rec.stop()
+                status = self._deliver(clip, rec, wav, duration)
             except Exception as exc:
-                print(f"[rec stop] {exc}", file=sys.stderr)
-                wav, dur_ms = b"", 0
-            # If Pa_CloseStream hung and this stream is now a zombie
-            # holding the audio device, flag PortAudio for reset before
-            # the next open. Without this, the NEXT FN press hangs in
-            # Pa_OpenStream and stays wedged forever.
-            if rec.orphaned:
-                with self._rec_lock:
-                    self._pa_needs_reset = True
+                print(f"[dictation] {exc}", file=sys.stderr)
+                callAfter(rumps.notification, "Dictation failed", "", str(exc))
+                status = "Dictation failed"
+            finally:
+                self._deliveries.task_done()
+            self._show_clip(clip, self.IDLE_TITLE, status)
 
-            # Very short presses (<400ms) are almost certainly accidental.
-            if not wav or dur_ms < 400:
-                status = "Too short — ignored"
-                return
+    def _save_for_recovery(self, clip, rec, wav, reason: str) -> str:
+        try:
+            save_unsent_recording(wav, language=clip.language, when=rec.started_at)
+        except OSError as exc:
+            detail = f"{reason}. Could not save the recording: {exc}"
+            callAfter(rumps.notification, "Recording could not be saved", "", detail)
+            return "⚠ Recording could not be saved"
+        callAfter(rumps.notification, "Recording saved for recovery", "", reason)
+        return "Recording saved for recovery"
 
+    def _deliver(self, clip, rec, wav: bytes, duration: int) -> str:
+        if rec.capture_error:
+            callAfter(rumps.notification, "Microphone capture problem", "", rec.capture_error)
+            if not wav:
+                return "⚠ Recording failed"
+        if not wav or duration < 400:
+            return "Too short — ignored"
+        if not wav[44:].strip(b"\x00"):
+            callAfter(rumps.notification, "Scribe heard nothing", "",
+                      "The microphone delivered silence. Check the input device in Sound Settings.")
+            return "⚠ Mic captured only silence"
+        if self._quitting:
+            return self._save_for_recovery(clip, rec, wav, "Scribe is quitting.")
+        try:
             if not groq_api_key():
-                status = "Set Groq API key in the menu"
-                rumps.notification(
-                    "Groq key missing", "",
-                    "Open the menu → 'Set Groq API key…' to enable dictation.",
-                )
-                return
+                return self._save_for_recovery(clip, rec, wav, "Set the Groq API key in the menu.")
+            language = None if clip.language == "auto" else clip.language
+            text = _apply_voice_tokens(transcribe(wav, language=language, raise_errors=True)).strip()
+        except Exception as exc:
+            return self._save_for_recovery(clip, rec, wav, str(exc))
+        if not text or is_garbage(text):
+            return "No speech detected"
 
-            # The device opened and callbacks arrived, but every sample is
-            # zero: a muted or disconnected input. Whisper would hallucinate
-            # or return nothing, and the user would never know why.
-            if not wav[44:].strip(b"\x00"):
-                status = "⚠ Mic captured only silence"
-                rumps.notification(
-                    "Scribe heard nothing", "",
-                    "The microphone delivered pure silence. Check the input "
-                    "device in System Settings → Sound, then try again.",
-                )
-                return
-
-            lang = None if self._lang == "auto" else self._lang
-            try:
-                text = transcribe(wav, language=lang,
-                                  raise_errors=True).strip()
-            except TranscriptionError as exc:
-                # Typically the network isn't back yet after a wake. Don't
-                # throw away what may be minutes of dictation.
-                try:
-                    saved = str(save_unsent_recording(wav))
-                except Exception as save_exc:
-                    print(f"[unsent] {save_exc}", file=sys.stderr)
-                    saved = "(could not save the audio)"
-                print(f"[stt] giving up: {exc}; audio at {saved}",
-                      file=sys.stderr)
-                status = "⚠ Transcription failed — audio saved"
-                rumps.notification(
-                    "Scribe couldn't transcribe", "Recording saved",
-                    "It will be transcribed automatically once the "
-                    f"connection is back.\n{str(exc)[:80]}",
-                )
-                return
-            # Turn spoken "slash/dash/underscore/etc." into literal chars
-            # before history, space-guard, and paste all see the same text.
-            text = _apply_voice_tokens(text)
-
-            if not text or is_garbage(text):
-                status = "No speech detected"
-                return
-
-            # Save to history FIRST. If paste crashes, the transcript is
-            # still safe and accessible from the History menu / ⌃⌘V.
-            try:
-                append_history(text, dur_ms)
-                callAfter(self._refresh_history_menu)
-            except Exception as exc:
-                print(f"[history] {exc}", file=sys.stderr)
-
-            # Prepend a space when the previous dictation landed in the
-            # same app recently and didn't end on whitespace/opener. Only
-            # the pasted string gets the prefix — history keeps the clean
-            # transcript. Read the bundle BEFORE pasting so focus-stealing
-            # side-effects of ⌘V can't confuse the check.
+        saved = True
+        try:
+            append_history(text, duration, rec.started_at)
+            callAfter(self._refresh_history_menu)
+        except OSError as exc:
+            saved = False
+            self._save_for_recovery(clip, rec, wav, f"Could not write to History: {exc}")
+        if not self._quitting:
             bundle = self._frontmost_bundle()
-            try:
-                to_paste = self._maybe_prepend_space(text, bundle)
-            except Exception as exc:
-                print(f"[space-guard] {exc}", file=sys.stderr)
-                to_paste = text
-
+            to_paste = self._maybe_prepend_space(text, bundle)
             try:
                 paste_text(to_paste)
                 self._record_paste(to_paste, bundle)
             except Exception as exc:
-                print(f"[paste] {exc}", file=sys.stderr)
-
-            status = text if len(text) <= 40 else text[:37] + "…"
-        except Exception as exc:
-            # Any uncaught error (network, JSON, unexpected) lands here and
-            # still reaches the finally below, so the UI always resets.
-            print(f"[finalize] unexpected: {exc}", file=sys.stderr)
-            status = "Error — see log"
-        finally:
-            self._back_to_idle(status)
-            # A clean stop leaves the child alive and this does nothing. It
-            # earns its keep when the stop had to SIGKILL: the replacement is
-            # built here, during transcription, instead of on the next press.
-            prewarm_recorder()
+                detail = f"{exc}. " + ("The transcript is in History." if saved else
+                                        "The transcript could not be written to History.")
+                callAfter(rumps.notification, "Transcript could not be pasted", "", detail)
+                return "⚠ Paste failed"
+        if rec.capture_error:
+            return "⚠ Recording was incomplete"
+        if not saved:
+            return "⚠ History write failed"
+        return text if len(text) <= 40 else text[:37] + "…"
 
     # -- back-to-back space guard ----------------------------------------
 
@@ -2168,7 +2020,6 @@ class ScribeApp(rumps.App):
         None if we can't determine it. Read-only NSWorkspace query — safe
         to call from any thread."""
         try:
-            from AppKit import NSWorkspace
             app = NSWorkspace.sharedWorkspace().frontmostApplication()
             if app is None:
                 return None
@@ -2185,30 +2036,11 @@ class ScribeApp(rumps.App):
         (passed in rather than re-read so the decision and the tracker
         update agree on "which app").
         """
-        if not text or text[0].isspace():
-            print("[space-guard] skip: transcript already starts with "
-                  "whitespace", file=sys.stderr)
+        if (not text or text[0].isspace() or self._last_paste_tail is None
+                or self._last_paste_tail in _NO_SPACE_BEFORE
+                or time.monotonic() - self._last_paste_ts > self._SPACE_GUARD_WINDOW
+                or bundle is None or bundle != self._last_paste_bundle):
             return text
-        if self._last_paste_tail is None:
-            print("[space-guard] skip: no previous paste recorded",
-                  file=sys.stderr)
-            return text
-        if self._last_paste_tail in _NO_SPACE_BEFORE:
-            print(f"[space-guard] skip: prev tail {self._last_paste_tail!r} "
-                  f"is in no-space set", file=sys.stderr)
-            return text
-        age = time.monotonic() - self._last_paste_ts
-        if age > self._SPACE_GUARD_WINDOW:
-            print(f"[space-guard] skip: prev paste was {age:.1f}s ago "
-                  f"(> {self._SPACE_GUARD_WINDOW}s)", file=sys.stderr)
-            return text
-        if bundle is None or bundle != self._last_paste_bundle:
-            print(f"[space-guard] skip: bundle mismatch "
-                  f"(now={bundle!r}, prev={self._last_paste_bundle!r})",
-                  file=sys.stderr)
-            return text
-        print(f"[space-guard] PREPEND: prev tail {self._last_paste_tail!r}, "
-              f"bundle {bundle!r}, age {age:.1f}s", file=sys.stderr)
         return " " + text
 
     def _record_paste(self, pasted: str, bundle: str | None) -> None:
@@ -2217,14 +2049,6 @@ class ScribeApp(rumps.App):
         self._last_paste_tail = pasted[-1] if pasted else None
         self._last_paste_bundle = bundle
         self._last_paste_ts = time.monotonic()
-        print(f"[space-guard] recorded: tail={self._last_paste_tail!r}, "
-              f"bundle={bundle!r}", file=sys.stderr)
-
-    def _back_to_idle(self, status: str) -> None:
-        def _ui() -> None:
-            self.title = ScribeApp.IDLE_TITLE
-            self.status_item.title = status
-        callAfter(_ui)
 
 
 # ---------- main ----------------------------------------------------------

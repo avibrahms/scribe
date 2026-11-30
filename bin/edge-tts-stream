@@ -1,4 +1,4 @@
-#!/Users/avi/.local/pipx/venvs/edge-tts/bin/python
+#!/usr/bin/env python3
 """
 Stream edge-tts audio with minimal latency and reliable stop.
 
@@ -13,18 +13,42 @@ import sys
 import threading
 import time
 
+ME = os.path.abspath(__file__)
+
+
+def my_version():
+    """Identify the helper and every local module a standby keeps in memory."""
+    directory = os.path.dirname(ME)
+    files = [ME] + [os.path.join(directory, name) for name in (
+        "tts_proc.py", "tts_lang.py", "tts_fallback.py", "tts_text.py")]
+    version = []
+    for path in files:
+        try:
+            stat = os.stat(path)
+        except FileNotFoundError:
+            version.append(None)   # optional module installed or removed later
+        else:
+            # The installer replaces changed files atomically. The inode also
+            # catches replacements whose size and modification time match.
+            version.append([stat.st_ino, stat.st_mtime_ns, stat.st_size])
+    return version
+
+
+# Capture before the first local import. The server checks against the
+# current files again when a client connects, including updates during startup.
+LOADED_VERSION = my_version()
+
 # Shared with speechify-tts-stream, deployed alongside: only one read runs at a
 # time, whichever helper started it.
-from tts_proc import CONFIG_DIR, claim, release, stop_existing
+from tts_proc import CONFIG_DIR, claim, player_command, player_lease, release, stop_command
 
-if __name__ == "__main__" and "--stop" in sys.argv[1:]:
+if __name__ == "__main__" and sys.argv[1:] == ["--stop"]:
     # Before anything else is loaded: a Stop should cost as little as it can.
-    stop_existing()
-    sys.exit(0)
+    sys.exit(stop_command())
 
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
 
-PLAYER_CMD = ["/opt/homebrew/bin/play", "-t", "mp3", "-q", "-"]
+PLAYER_CMD = player_command()
 
 
 def parse_args():
@@ -357,7 +381,7 @@ class Playback:
                     # never leaves an empty player complaining.
                     try:
                         self.player = subprocess.Popen(
-                            PLAYER_CMD, stdin=subprocess.PIPE)
+                            PLAYER_CMD, stdin=subprocess.PIPE, pass_fds=player_lease())
                     except OSError as exc:
                         raise PlayerError(
                             f"Can't start the audio player: {exc}")
@@ -370,14 +394,14 @@ class Playback:
                 self.player.stdin.flush()
             if self.player is not None and not self.aborted:
                 self.player.stdin.close()
-                if self.player.wait() > 0:
+                if self.player.wait() != 0:
                     raise PlayerError("The audio player failed "
                                       f"(exit {self.player.returncode}).")
         except PlayerError as exc:
             self._fail(exc)
         except (BrokenPipeError, ValueError):
             # Killed by a signal = a Stop, which takes us down with it anyway.
-            if not self.aborted and self.player.wait() > 0:
+            if not self.aborted:
                 self._fail(PlayerError("The audio player quit unexpectedly."))
         except Exception as exc:
             self._fail(PlayerError(f"The audio player failed: {exc}"))
@@ -536,6 +560,8 @@ async def fetch_once(text, voice, rate, pitch, volume, urls, read, attempt):
                     if attempt["first"] is None:
                         attempt["first"] = time.monotonic()
                     audio += chunk["data"]
+        if not audio:
+            raise ValueError("The voice service returned no audio.")
     except Exception:
         # The next connection goes to the next endpoint.
         if read["url"] == at:
@@ -746,16 +772,6 @@ STANDBY_LOCK = os.path.join(CONFIG_DIR, "standby.lock")
 STANDBY_IDLE_S = 600
 STANDBY_SPAWN_AFTER_S = 2.0   # once this read's own loading is done
 SERVING = False               # whether this process is a standby at work
-ME = os.path.abspath(__file__)
-
-
-def my_version():
-    """Changes whenever this file does: a standby from before an update must
-    not read with the old code."""
-    try:
-        return os.path.getmtime(ME)
-    except OSError:
-        return 0
 
 
 def spawn_standby():
@@ -822,8 +838,9 @@ def standby():
     import io
     import socket
     import edge_tts  # noqa: F401
+    if os.getpgrp() != os.getpid():
+        os.setpgrp()  # the socket watcher must only signal this standby and its player
     load_tools()
-    version = my_version()
 
     os.makedirs(CONFIG_DIR, exist_ok=True)
     lock = open(STANDBY_LOCK, "w")
@@ -859,7 +876,7 @@ def standby():
         conn.settimeout(None)
     except (OSError, ValueError):
         return 0
-    if job.get("version") != version or version != my_version():
+    if job.get("version") != LOADED_VERSION or LOADED_VERSION != my_version():
         _send(conn, {"status": None})
         return 0
     spawn_standby_later()
@@ -898,13 +915,11 @@ def main():
     args = parse_args()
 
     if args["stop"]:
-        stop_existing()
-        return
+        return stop_command()
     if args["standby"]:
         return standby()
 
     # Stop any existing speech first
-    stop_existing()
     claim()
     signal.signal(signal.SIGTERM, _on_stop)
 

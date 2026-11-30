@@ -17,7 +17,6 @@ one unit. This script checks, on real Edge voices:
 Voices default to the ones set in Scribe. Needs edge-tts, ffmpeg and network.
 """
 import asyncio
-import filecmp
 import importlib.machinery
 import importlib.util
 import json
@@ -26,11 +25,14 @@ import re
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 REPO_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin")
 DEPLOYED_BIN = os.path.expanduser("~/bin")
 SETTINGS = os.path.expanduser("~/.config/speak-selection/settings.json")
 sys.path.insert(0, REPO_BIN)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import read_aloud_helpers  # noqa: E402
 import edge_tts  # noqa: E402
 import tts_text  # noqa: E402
 
@@ -106,14 +108,7 @@ def check_rows(voice, helper):
 
 
 def check_deployed():
-    ok = True
-    for name in ("tts_text.py", "tts_lang.py", "tts_proc.py", "tts_fallback.py",
-                 "edge-tts-stream", "speechify-tts-stream", "speak-selection.sh"):
-        deployed = os.path.join(DEPLOYED_BIN, name)
-        if os.path.exists(deployed) and not filecmp.cmp(
-                os.path.join(REPO_BIN, name), deployed, shallow=False):
-            print(f"FAIL ~/bin/{name} differs from bin/{name}: the hotkey still runs the old one")
-            ok = False
+    ok = read_aloud_helpers.check_deployed(DEPLOYED_BIN)
     if ok:
         print("ok   ~/bin matches bin/")
     return ok

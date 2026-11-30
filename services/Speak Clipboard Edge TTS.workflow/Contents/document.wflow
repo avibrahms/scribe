@@ -53,8 +53,7 @@
 				<dict>
 					<key>COMMAND_STRING</key>
 					<string>export LANG=en_US.UTF-8
-(pbpaste | ~/bin/speak-selection.sh --stdin 2&gt;/dev/null &amp;)
-exit 0</string>
+exec "$HOME/bin/speak-selection.sh"</string>
 					<key>CheckedForUserDefaultShell</key>
 					<true/>
 					<key>inputMethod</key>

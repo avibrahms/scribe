@@ -8,20 +8,28 @@
 # picked there, and whenever Speechify is unavailable.
 #
 # Triggered via the "Speak Selection" Quick Action (⌃D) and the clipboard
-# one (⌃X). Accepts the text as $1, on stdin (--stdin), or from the clipboard.
+# one (⌃X). Accepts selected items as arguments, text on stdin (--stdin), or the clipboard.
 
 KEY_FILE="$HOME/.config/speak-selection/speechify_key"
 EDGE="$HOME/bin/edge-tts-stream"
 SPEECHIFY="$HOME/bin/speechify-tts-stream"
 PICK_ENGINE="$HOME/bin/tts_engine.py"
 
-# --- gather text -----------------------------------------------------------
-if [ "$1" = "--stdin" ]; then
-    TEXT="$(cat)"
-elif [ -n "$1" ]; then
-    TEXT="$1"
+report_failure() {
+    printf '%s\n' "$1" >&2
+    osascript -e 'on run argv' \
+        -e 'display notification (item 1 of argv) with title "Read aloud failed"' \
+        -e 'end run' "$1" >/dev/null 2>&1
+}
+
+# New selection workflows pass their full input on stdin. Older workflows
+# may pass several selected items as arguments.
+if [ "$#" -eq 1 ] && [ "$1" = "--stdin" ]; then
+    TEXT="$(cat)" || { report_failure "Could not read the selected text."; exit 1; }
+elif [ "$#" -gt 0 ]; then
+    TEXT="$(printf '%s\n' "$@")"
 else
-    TEXT="$(pbpaste)"
+    TEXT="$(pbpaste)" || { report_failure "Could not read the clipboard."; exit 1; }
 fi
 [ -z "$TEXT" ] && exit 0
 
@@ -46,11 +54,13 @@ fi
 # "[…-tts] reason" line on stderr (Stop kills them by signal instead), so say
 # why rather than leaving the hotkey silently dead.
 ERR="$(printf '%s' "$TEXT" | "$HELPER" --stdin 2>&1 >/dev/null)"
-if [ $? -eq 1 ]; then
-    REASON="$(printf '%s\n' "$ERR" | sed -n 's/^\[[a-z]*-tts\] //p' | tail -1)"
-    # Passed as an argument, never spliced into the AppleScript source.
-    osascript -e 'on run argv' \
-        -e 'display notification (item 1 of argv) with title "Read aloud failed"' \
-        -e 'end run' "${REASON:-The speech helper failed.}" >/dev/null 2>&1
+status=$?
+case "$status" in
+    0|137|143) exit 0 ;;  # an intentional Stop sends SIGTERM or SIGKILL
+esac
+REASON="$(printf '%s\n' "$ERR" | sed -n 's/^\[[a-z]*-tts\] //p' | tail -1)"
+if [ "$status" -eq 126 ] || [ "$status" -eq 127 ]; then
+    REASON="Could not start the read-aloud helper. Reinstall the read-aloud helpers."
 fi
-exit 0
+report_failure "${REASON:-The speech helper failed (exit $status).}"
+exit "$status"
