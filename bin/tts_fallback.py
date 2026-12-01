@@ -11,7 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
-from tts_proc import player_lease
+from tts_proc import player_lease, wait_awake
 
 SAY = "/usr/bin/say"
 OSASCRIPT = "/usr/bin/osascript"
@@ -90,6 +90,7 @@ def speak_with_system_voice(text, locale=None):
             "w", encoding="utf-8", prefix="scribe-say-", suffix=".txt") as f:
         f.write(text)
         f.flush()
+        wait_awake()   # the output must be awake, or `say` loses its first words
         try:
             return subprocess.run(
                 cmd + ["-f", f.name], stdin=subprocess.DEVNULL,

@@ -39,8 +39,10 @@ def my_version():
 LOADED_VERSION = my_version()
 
 # Shared with speechify-tts-stream, deployed alongside: only one read runs at a
-# time, whichever helper started it.
-from tts_proc import CONFIG_DIR, claim, player_command, player_lease, release, stop_command
+# time, whichever helper started it, and the audio output is woken up before
+# the voice plays.
+from tts_proc import (CONFIG_DIR, awake_in, claim, player_command, player_lease,
+                      release, stop_command, stop_waking, wake_output)
 
 if __name__ == "__main__" and sys.argv[1:] == ["--stop"]:
     # Before anything else is loaded: a Stop should cost as little as it can.
@@ -375,6 +377,16 @@ class Playback:
                 data = self._next()
                 if data is None:
                     break
+                if self.player is None:
+                    # Not before the output is awake, or the first words
+                    # are lost (tts_proc.wake_output); close() cuts it short.
+                    deadline = time.monotonic() + awake_in()
+                    with self.cond:
+                        while (not self.aborted
+                               and time.monotonic() < deadline):
+                            self.cond.wait(deadline - time.monotonic())
+                        if self.aborted:
+                            break
                 now = time.monotonic()
                 if self.player is None:
                     # Started on the first audio, so a service that refuses
@@ -707,7 +719,18 @@ def voice_locale(voice):
 def read_text(text, args):
     """Read the text aloud. Returns (status, played): status 1 when nothing
     could read it (reason on stderr), None when Edge could not start and
-    `args["edge_only"]` leaves the other voices to the caller."""
+    `args["edge_only"]` leaves the other voices to the caller.
+
+    The audio output is woken up while the voice is fetched, by whichever
+    process reads: this one, or the standby."""
+    try:
+        wake_output()
+        return _read_text(text, args)
+    finally:
+        stop_waking()
+
+
+def _read_text(text, args):
     load_tools()
     # Load settings, CLI args take priority
     settings = load_settings()
@@ -736,6 +759,8 @@ def read_text(text, args):
     if (tts_fallback is not None and not played
             and worth_upgrading(errors) and upgrade_edge_tts()):
         # A fresh process, so the upgraded edge-tts is the one imported.
+        # It wakes the output itself.
+        stop_waking()
         tts_fallback.exec_with_stdin(
             [sys.executable, os.path.abspath(__file__), "--stdin",
              "--voice", voice, "--rate", rate, "--pitch", pitch,

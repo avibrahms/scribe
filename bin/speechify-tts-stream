@@ -24,8 +24,10 @@ import urllib.error
 from xml.sax.saxutils import escape
 
 # Shared with edge-tts-stream, deployed alongside: only one read runs at a
-# time, and `edge-tts-stream --stop` (and Scribe's stop) kills ours too.
-from tts_proc import CONFIG_DIR, claim, player_command, player_lease, release, stop_command
+# time, `edge-tts-stream --stop` (and Scribe's stop) kills ours too, and the
+# audio output is woken up before the voice plays.
+from tts_proc import (CONFIG_DIR, claim, player_command, player_lease, release,
+                      stop_command, stop_waking, wait_awake, wake_output)
 
 SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
 KEY_FILE = os.path.join(CONFIG_DIR, "speechify_key")
@@ -340,6 +342,9 @@ def stream_tts(text, voice, speed, language, api_key):
                     with urllib.request.urlopen(req, timeout=60) as resp:
                         for block in audio_blocks(resp, keep_tag=player is None):
                             if player is None:
+                                # The voice speaks at once: not before the
+                                # output is awake, or its first words are lost.
+                                wait_awake()
                                 player = subprocess.Popen(
                                     PLAYER_CMD, stdin=subprocess.PIPE, pass_fds=player_lease())
                             player.stdin.write(block)
@@ -394,6 +399,7 @@ def hand_off_to_edge(text, reason):
         return
     tts_fallback.notify("Read aloud: using Microsoft Edge",
                         f"Speechify failed: {reason}")
+    stop_waking()   # Edge wakes the output itself
     try:
         tts_fallback.exec_with_stdin([EDGE_HELPER, "--stdin"], text)
     except OSError:
@@ -411,6 +417,8 @@ def main():
     claim()
 
     try:
+        # While the voice is fetched: about 0.7 s before its first audio.
+        wake_output()
         if args["stdin"]:
             args["text"] = sys.stdin.read()
         if not args["text"]:
@@ -454,6 +462,7 @@ def main():
         hand_off_to_edge(unread, reason)
         return 1
     finally:
+        stop_waking()
         release()
 
 
